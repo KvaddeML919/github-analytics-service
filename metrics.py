@@ -70,6 +70,92 @@ def compute_median_merge_hours(merged_items: List[Dict[str, Any]]) -> Optional[f
     return round(statistics.median(durations), 1) if durations else None
 
 
+def _is_non_negative_int(value: Any) -> bool:
+    """Return True for real ``int`` values ``>= 0`` (booleans excluded)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def compute_median_pr_size(pr_details: List[Dict[str, Any]]) -> Optional[int]:
+    """Median PR size in changed lines (additions + deletions).
+
+    The median keeps one giant refactor from making a team look like it writes
+    enormous PRs. PRs whose GraphQL counts are missing or malformed are skipped;
+    ``None`` means "cannot be calculated".
+    """
+    sizes: List[int] = []
+    for pr in pr_details or []:
+        if not isinstance(pr, dict):
+            continue
+        additions = pr.get("additions")
+        deletions = pr.get("deletions")
+        if not _is_non_negative_int(additions) or not _is_non_negative_int(deletions):
+            continue
+        sizes.append(additions + deletions)
+    return int(round(statistics.median(sizes))) if sizes else None
+
+
+def compute_median_first_review_hours(pr_details: List[Dict[str, Any]]) -> Optional[float]:
+    """Median hours from PR creation to the first human peer review.
+
+    Bots, self-reviews, and pending (unsubmitted) reviews are ignored, and the
+    earliest valid review per PR is used so review order does not matter.
+    """
+    first_review_hours: List[float] = []
+
+    for pr in pr_details or []:
+        if not isinstance(pr, dict):
+            continue
+        created_at = pr.get("createdAt")
+        if not isinstance(created_at, str) or not created_at:
+            continue
+        try:
+            created = parse_iso(created_at)
+        except (ValueError, TypeError, AttributeError):
+            continue
+
+        pr_author = ((pr.get("author") or {}).get("login") or "").lower()
+
+        reviews = pr.get("reviews")
+        review_nodes = (reviews or {}).get("nodes") if isinstance(reviews, dict) else None
+
+        valid_hours: List[float] = []
+        for review in review_nodes or []:
+            if not isinstance(review, dict):
+                continue
+            if review.get("state") == "PENDING":
+                continue
+
+            submitted_at = review.get("submittedAt")
+            if not isinstance(submitted_at, str) or not submitted_at:
+                continue
+
+            reviewer = review.get("author") or {}
+            if not isinstance(reviewer, dict):
+                continue
+            if reviewer.get("__typename") == "Bot":
+                continue
+
+            reviewer_login = (reviewer.get("login") or "").lower()
+            if not reviewer_login or reviewer_login.endswith("[bot]"):
+                continue
+            if pr_author and reviewer_login == pr_author:
+                continue
+
+            try:
+                submitted = parse_iso(submitted_at)
+            except (ValueError, TypeError, AttributeError):
+                continue
+
+            hours = (submitted - created).total_seconds() / 3600
+            if hours >= 0:
+                valid_hours.append(hours)
+
+        if valid_hours:
+            first_review_hours.append(min(valid_hours))
+
+    return round(statistics.median(first_review_hours), 1) if first_review_hours else None
+
+
 def compute_coding_day_stats(
     commit_items: List[Dict[str, Any]], start_date: date, end_date: date,
 ) -> Tuple[Optional[float], int]:

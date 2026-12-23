@@ -21,6 +21,8 @@ COLUMNS = [
     ("Merge Rate %",              "merge_rate_pct",            12),
     ("Avg Merge Time (hrs)",      "avg_merge_time_hrs",        20),
     ("Median Merge Time (hrs)",   "median_merge_time_hrs",     22),
+    ("Median PR Size (lines)",    "median_pr_size",            20),
+    ("Median 1st Review (hrs)",   "median_first_review_hrs",   22),
     ("Total Commits",             "total_commits",             13),
     ("Commits / Day",             "commits_per_coding_day",    14),
     ("Coding Days / Week",        "avg_coding_days_per_week",  18),
@@ -38,6 +40,8 @@ COLUMN_NUMBER_FORMATS: Dict[str, str] = {
     "merge_rate_pct": "0.0",
     "avg_merge_time_hrs": "#,##0.0",
     "median_merge_time_hrs": "#,##0.0",
+    "median_pr_size": "#,##0",
+    "median_first_review_hrs": "#,##0.0",
     "total_commits": "#,##0",
     "commits_per_coding_day": "0.0",
     "avg_coding_days_per_week": "0.0",
@@ -52,6 +56,8 @@ TEAM_AVG_KEYS = [
     "merge_rate_pct",
     "avg_merge_time_hrs",
     "median_merge_time_hrs",
+    "median_pr_size",
+    "median_first_review_hrs",
     "commits_per_coding_day",
     "avg_coding_days_per_week",
     "weekend_commits",
@@ -251,13 +257,16 @@ def print_console_tables(
     info(f"\n{'─' * 120}")
     info("COLLABORATION & QUALITY")
     hdr2 = (f"{'Username':<20} {'Reviews':>8} {'Commented':>10} "
-            f"{'Merge Time':>11} {'Med Merge':>11} {'Repos':>6}")
+            f"{'Merge Time':>11} {'Med Merge':>11} {'1st Review':>11} "
+            f"{'PR Size':>8} {'Repos':>6}")
     info(hdr2)
     info("─" * len(hdr2))
 
     def _print_collab_row(r: Row) -> None:
         merge_str = _fmt_val(r.get("avg_merge_time_hrs"), suffix="h")
         median_str = _fmt_val(r.get("median_merge_time_hrs"), suffix="h")
+        first_review_str = _fmt_val(r.get("median_first_review_hrs"), suffix="h")
+        pr_size_str = _fmt_val(r.get("median_pr_size"))
         reviews = _fmt_val(r.get("reviews_given"), na="")
         commented = _fmt_val(r.get("prs_commented_on"), na="")
         repos = _fmt_val(r.get("active_repos"), na="")
@@ -266,6 +275,8 @@ def print_console_tables(
               f"{commented:>10} "
               f"{merge_str:>11} "
               f"{median_str:>11} "
+              f"{first_review_str:>11} "
+              f"{pr_size_str:>8} "
               f"{repos:>6}")
 
     for r in results:

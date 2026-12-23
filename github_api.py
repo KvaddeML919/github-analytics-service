@@ -34,6 +34,13 @@ _TRANSIENT_STATUS_CODES = {500, 502, 503, 504}
 # Captured at import time so tests that monkeypatch ``requests.get`` keep
 # working: when the attribute is replaced we bypass the pooled session.
 _DEFAULT_REQUESTS_GET = requests.get
+_DEFAULT_REQUESTS_POST = requests.post
+
+# PR reference patterns. Search results link PRs through the REST API URL
+# (``.../repos/{owner}/{repo}/pulls/{n}``) or, for issue-shaped payloads,
+# the issue URL. HTML links are the fallback.
+_PR_API_REF_RE = re.compile(r".*/repos/([^/]+)/([^/]+)/(?:pulls|issues)/(\d+)")
+_PR_HTML_REF_RE = re.compile(r".*/([^/]+)/([^/]+)/pull/(\d+)")
 
 # Per-thread keep-alive sessions (main thread + search call paths).
 _MAIN_SESSION_LOCAL = threading.local()
@@ -116,6 +123,34 @@ def _http_get(
 
     session = _get_session(local_storage, tracked_sessions, lock)
     return session.get(url, params=params, headers=headers, timeout=timeout)
+
+
+def _http_post(
+    url: str,
+    *,
+    json: Optional[Dict[str, Any]] = None,
+    headers: Optional[Headers] = None,
+    timeout: Optional[int] = None,
+) -> requests.Response:
+    """POST ``url`` reusing a keep-alive session.
+
+    Mirrors ``_http_get``: when ``requests.post`` has been monkeypatched
+    (tests), delegate to it directly so those mocks keep working.
+    """
+    if requests.post is not _DEFAULT_REQUESTS_POST:
+        return requests.post(url, json=json, headers=headers, timeout=timeout)
+
+    session = _get_session()
+    return session.post(url, json=json, headers=headers, timeout=timeout)
+
+
+def _graphql_url() -> str:
+    """Derive the GraphQL endpoint from the configured REST API base."""
+    base = GITHUB_API.rstrip("/")
+    if base.endswith("/api/v3"):
+        # GitHub Enterprise Server: https://host/api/v3 -> https://host/api/graphql
+        return base[:-3] + "/graphql"
+    return f"{base}/graphql"
 
 
 def _get_header(resp: requests.Response, name: str, default: Any = None) -> Any:
@@ -734,5 +769,246 @@ def fetch_pr_branch_commits(
                 pass
 
     return list(commits_by_sha.values())
+
+
+# ---------------------------------------------------------------------------
+# PR size & first-review details (batched GraphQL)
+# ---------------------------------------------------------------------------
+
+def _parse_pr_ref(item: PullRequestItem) -> Optional[Tuple[str, str, int]]:
+    """Extract ``(owner, repo, number)`` from a search result PR item."""
+    pull_request = item.get("pull_request")
+    api_url = (pull_request.get("url") if isinstance(pull_request, dict) else None) or item.get("url")
+    if api_url:
+        match = _PR_API_REF_RE.match(str(api_url))
+        if match:
+            return match.group(1), match.group(2), int(match.group(3))
+
+    html_url = item.get("html_url")
+    if html_url:
+        match = _PR_HTML_REF_RE.match(str(html_url))
+        if match:
+            return match.group(1), match.group(2), int(match.group(3))
+    return None
+
+
+_PR_DETAIL_FIELDS = """
+      createdAt
+      additions
+      deletions
+      author { login }
+      reviews(first: 20) {
+        nodes {
+          submittedAt
+          state
+          author { __typename login }
+        }
+      }
+"""
+
+
+def _build_pr_detail_query(
+    refs: List[Tuple[str, str, int]],
+) -> Tuple[str, Dict[str, Any]]:
+    """Build one parameterized GraphQL query covering ``refs`` via aliases."""
+    variable_defs: List[str] = []
+    fields: List[str] = []
+    variables: Dict[str, Any] = {}
+    for index, (owner, repo, number) in enumerate(refs):
+        variable_defs.extend([
+            f"$o{index}: String!",
+            f"$r{index}: String!",
+            f"$n{index}: Int!",
+        ])
+        variables[f"o{index}"] = owner
+        variables[f"r{index}"] = repo
+        variables[f"n{index}"] = number
+        fields.append(
+            f"  pr{index}: repository(owner: $o{index}, name: $r{index}) {{\n"
+            f"    pullRequest(number: $n{index}) {{{_PR_DETAIL_FIELDS}    }}\n"
+            "  }"
+        )
+    query = f"query({', '.join(variable_defs)}) {{\n" + "\n".join(fields) + "\n}"
+    return query, variables
+
+
+def _is_graphql_rate_limited(payload: Dict[str, Any]) -> bool:
+    """Return True when a GraphQL 200 response only reports a rate limit."""
+    if payload.get("data"):
+        return False
+    errors = payload.get("errors") or []
+    if not isinstance(errors, list):
+        return False
+    for err in errors:
+        if not isinstance(err, dict):
+            continue
+        if str(err.get("type") or "").upper() == "RATE_LIMITED":
+            return True
+    return False
+
+
+def _extract_pr_details(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Collect every non-null ``pullRequest`` object from a GraphQL payload.
+
+    Partial failures are normal: GitHub returns ``null`` for aliases it could
+    not resolve (e.g. a PR the token cannot see) alongside the resolved ones,
+    so null aliases are skipped rather than treated as fatal.
+    """
+    data = payload.get("data") or {}
+    if not isinstance(data, dict):
+        return []
+    details: List[Dict[str, Any]] = []
+    for value in data.values():
+        if not isinstance(value, dict):
+            continue
+        pr = value.get("pullRequest")
+        if isinstance(pr, dict):
+            details.append(pr)
+    return details
+
+
+def fetch_pr_details_graphql(
+    pr_items: List[PullRequestItem], headers: Headers, batch_size: int = 25,
+) -> List[Dict[str, Any]]:
+    """Fetch PR size (additions/deletions) and first-review data via GraphQL.
+
+    PRs are looked up in batches of ``batch_size`` through a single
+    parameterized query per batch, which keeps the API cost at one request per
+    25 PRs instead of two REST calls per PR.
+
+    GraphQL is optional: any failure (404/401/non-rate-limit 403, exhausted
+    retries, unreadable payload) logs a warning and returns whatever was
+    already collected so the rest of the run still succeeds.
+    """
+    if not pr_items:
+        return []
+
+    refs: List[Tuple[str, str, int]] = []
+    seen: set = set()
+    for item in pr_items:
+        ref = _parse_pr_ref(item)
+        if ref is not None and ref not in seen:
+            seen.add(ref)
+            refs.append(ref)
+
+    if not refs:
+        return []
+
+    info(f"  Fetching PR size & review details ({len(refs)} PRs via GraphQL) ...")
+
+    url = _graphql_url()
+    req_headers = {**headers, "Content-Type": "application/json"}
+    details: List[Dict[str, Any]] = []
+    stop = False
+
+    for start in range(0, len(refs), batch_size):
+        if stop:
+            break
+        batch = refs[start:start + batch_size]
+        query, variables = _build_pr_detail_query(batch)
+        payload: Optional[Dict[str, Any]] = None
+
+        for attempt in range(1, config.max_retries + 1):
+            try:
+                resp = _http_post(
+                    url,
+                    json={"query": query, "variables": variables},
+                    headers=req_headers,
+                    timeout=config.request_timeout_seconds,
+                )
+            except requests.exceptions.Timeout:
+                if attempt < config.max_retries:
+                    time.sleep(min(2 ** (attempt - 1), 10))
+                    continue
+                warning(
+                    "    Warning: GraphQL PR detail request timed out; "
+                    "PR size and 1st review metrics may be incomplete."
+                )
+                stop = True
+                break
+            except requests.exceptions.ConnectionError as exc:
+                _reset_session()
+                if attempt < config.max_retries:
+                    time.sleep(min(2 ** (attempt - 1), 10))
+                    continue
+                warning(
+                    f"    Warning: GraphQL connection error; PR size and 1st review "
+                    f"metrics may be incomplete: {exc}"
+                )
+                stop = True
+                break
+            except requests.exceptions.RequestException as exc:
+                if attempt < config.max_retries:
+                    time.sleep(min(2 ** (attempt - 1), 10))
+                    continue
+                warning(
+                    f"    Warning: GraphQL request failed; PR size and 1st review "
+                    f"metrics may be incomplete: {exc}"
+                )
+                stop = True
+                break
+
+            if _is_rate_limit_response(resp):
+                if attempt < config.max_retries:
+                    _handle_rate_limit(resp, attempt, config.max_retries)
+                    continue
+                warning(
+                    "    Warning: GraphQL rate limit exhausted; PR size and 1st review "
+                    "metrics may be incomplete."
+                )
+                stop = True
+                break
+
+            if resp.status_code in _TRANSIENT_STATUS_CODES:
+                if attempt < config.max_retries:
+                    time.sleep(min(2 ** (attempt - 1), 10))
+                    continue
+                warning(
+                    f"    Warning: GraphQL endpoint returned HTTP {resp.status_code}; "
+                    "PR size and 1st review metrics may be incomplete."
+                )
+                stop = True
+                break
+
+            if resp.status_code != 200:
+                warning(
+                    f"    Warning: GraphQL endpoint unavailable (HTTP {resp.status_code}); "
+                    "skipping PR size and 1st review lookups (those columns show N/A)."
+                )
+                stop = True
+                break
+
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                warning(
+                    "    Warning: GraphQL endpoint returned an unreadable response; "
+                    "skipping PR size and 1st review lookups (those columns show N/A)."
+                )
+                stop = True
+                break
+
+            # GitHub reports quota exhaustion as HTTP 200 with errors.
+            if _is_graphql_rate_limited(data):
+                if attempt < config.max_retries:
+                    _handle_rate_limit(resp, attempt, config.max_retries)
+                    continue
+                warning(
+                    "    Warning: GraphQL rate limit exhausted; PR size and 1st review "
+                    "metrics may be incomplete."
+                )
+                stop = True
+                break
+
+            payload = data
+            break
+
+        if payload is None:
+            continue
+        details.extend(_extract_pr_details(payload))
+
+    return details
 
 

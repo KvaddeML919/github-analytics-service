@@ -133,6 +133,8 @@ The report window is an inclusive range of calendar dates ending yesterday, calc
 | **Merge Rate %** | Merged PRs divided by Total PRs (capped at 100%). |
 | **Avg Merge Time (hrs)** | Mean elapsed calendar hours (`merged_at - created_at`) for merged PRs created in the window. `N/A` if none. |
 | **Median Merge Time (hrs)** | Median (P50) of the same merge durations — not skewed by one PR left open for weeks. `N/A` if none. |
+| **Median PR Size (lines)** | Median (P50) of `additions + deletions` across the member's merged PRs in the window (fetched via batched GraphQL). Not skewed by one giant refactor. `N/A` if unavailable. |
+| **Median 1st Review (hrs)** | Median (P50) hours from PR creation to the first human peer review, per merged PR. Bot reviews, self-reviews, and pending reviews are ignored. `N/A` if unavailable. |
 | **Total Commits** | Unique non-merge commit SHAs (0 or 1 parent) authored in the window, combining commit search and PR branches (to include squash-merged and open PRs). |
 | **Commits / Day** | Total Commits divided by days with at least one commit (commits per *active* day, not calendar day). |
 | **Coding Days / Week** | Active commit dates normalized to a 7-day week (Appfire Flow formula: weekends count, zero-commit weeks are omitted, partial weeks are normalized). `N/A` if none. |

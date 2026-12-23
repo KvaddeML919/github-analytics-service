@@ -16,7 +16,9 @@ import github_stats
 from metrics import compute_avg_merge_hours
 from metrics import compute_active_weeks, compute_median_merge_hours
 from metrics import compute_coding_day_stats, compute_weekend_commits
+from metrics import compute_median_pr_size, compute_median_first_review_hours
 from output import COLUMNS
+from output import COLUMN_NUMBER_FORMATS, TEAM_AVG_KEYS, TEAM_TOTAL_KEYS
 from output import compute_team_averages, compute_team_totals
 from output import print_console_tables
 
@@ -1210,6 +1212,468 @@ class ValidateTokenTests(unittest.TestCase):
         self.assertTrue(any("Configure SSO" in line for line in lines), lines)
         self.assertTrue(any(sso_url in line for line in lines), lines)
         error.assert_not_called()
+
+
+class GraphQLPRMetricsTests(unittest.TestCase):
+    """Coverage for median PR size and median first-review hours."""
+
+    @staticmethod
+    def _user_row(username, **overrides):
+        row = {key: 0 for _, key, _ in COLUMNS}
+        row.update({
+            "username": username,
+            "avg_merge_time_hrs": None,
+            "median_merge_time_hrs": None,
+            "median_pr_size": None,
+            "median_first_review_hrs": None,
+            "avg_coding_days_per_week": None,
+            "active_weeks": "",
+        })
+        row.update(overrides)
+        return row
+
+    @staticmethod
+    def _pr_item(owner, repo, number, kind="pulls"):
+        return {
+            "pull_request": {
+                "url": f"https://api.github.com/repos/{owner}/{repo}/{kind}/{number}",
+            },
+        }
+
+    # -- GraphQL endpoint derivation ------------------------------------
+
+    def test_graphql_url_derives_github_com_and_ghes(self):
+        with patch.object(github_api, "GITHUB_API", "https://api.github.com"):
+            self.assertEqual(
+                github_api._graphql_url(), "https://api.github.com/graphql",
+            )
+
+        with patch.object(github_api, "GITHUB_API", "https://api.github.com/"):
+            self.assertEqual(
+                github_api._graphql_url(), "https://api.github.com/graphql",
+            )
+
+        with patch.object(github_api, "GITHUB_API", "https://git-gen.ida.avast.com/api/v3"):
+            self.assertEqual(
+                github_api._graphql_url(),
+                "https://git-gen.ida.avast.com/api/graphql",
+            )
+
+        with patch.object(github_api, "GITHUB_API", "https://git-gen.ida.avast.com/api/v3/"):
+            self.assertEqual(
+                github_api._graphql_url(),
+                "https://git-gen.ida.avast.com/api/graphql",
+            )
+
+    # -- Pure metric computations ---------------------------------------
+
+    def test_compute_median_pr_size_resists_outliers_and_skips_invalid(self):
+        pr_details = [
+            {"additions": 5, "deletions": 5},          # 10 lines
+            {"additions": 40, "deletions": 10},        # 50 lines
+            {"additions": 9000, "deletions": 1000},    # 10,000 lines
+            {"additions": 10},                         # missing deletions
+            {"additions": True, "deletions": 5},       # bool is not a size
+            {"additions": -1, "deletions": 5},         # negative
+            {"additions": "10", "deletions": 5},       # malformed
+            "not-a-dict",
+        ]
+
+        # One giant PR drags the mean to 3,353 lines; the median stays at 50.
+        self.assertEqual(compute_median_pr_size(pr_details), 50)
+        self.assertIsNone(compute_median_pr_size([]))
+        self.assertIsNone(compute_median_pr_size([{"additions": True, "deletions": 5}]))
+        self.assertIsNone(compute_median_pr_size([{"additions": 0}]))
+        # Zero-line PRs are valid and do count.
+        self.assertEqual(
+            compute_median_pr_size([
+                {"additions": 0, "deletions": 0},
+                {"additions": 0, "deletions": 0},
+                {"additions": 30, "deletions": 0},
+            ]),
+            0,
+        )
+
+    def test_compute_median_first_review_hours_excludes_bots_self_and_pending(self):
+        def review(login, submitted_at, state="COMMENTED", typename="User"):
+            author = {"login": login, "__typename": typename} if login else None
+            return {"author": author, "submittedAt": submitted_at, "state": state}
+
+        pr_details = [
+            {
+                # PR A: only the human review at +4h counts; bot, [bot],
+                # self-review and PENDING reviews are skipped.
+                "createdAt": "2026-01-01T00:00:00Z",
+                "author": {"login": "alice"},
+                "reviews": {"nodes": [
+                    review("dependabot", "2026-01-01T00:30:00Z", typename="Bot"),
+                    review("renovate[bot]", "2026-01-01T00:40:00Z"),
+                    review("Alice", "2026-01-01T00:50:00Z"),
+                    review("carol", "2026-01-01T00:55:00Z", state="PENDING"),
+                    None,
+                    review("", "2026-01-01T01:00:00Z"),
+                    review("dave", "2026-01-01T04:00:00Z"),
+                    review("erin", "2026-01-01T10:00:00Z"),
+                ]},
+            },
+            {
+                # PR B: reviews arrive out of order; the earliest (2h) wins.
+                "createdAt": "2026-01-02T00:00:00Z",
+                "author": {"login": "bob"},
+                "reviews": {"nodes": [
+                    review("carol", "2026-01-02T10:00:00Z"),
+                    review("dave", "2026-01-02T02:00:00Z"),
+                ]},
+            },
+            {
+                # PR C: nothing but bots/self/pending, so it contributes nothing.
+                "createdAt": "2026-01-03T00:00:00Z",
+                "author": {"login": "carol"},
+                "reviews": {"nodes": [
+                    review("ci-bot", "2026-01-03T01:00:00Z", typename="Bot"),
+                    review("carol", "2026-01-03T02:00:00Z"),
+                    review("dave", "2026-01-03T03:00:00Z", state="PENDING"),
+                ]},
+            },
+            {
+                # PR D: malformed creation time, so it is skipped entirely.
+                "createdAt": "not-a-timestamp",
+                "author": {"login": "dave"},
+                "reviews": {"nodes": [review("erin", "2026-01-04T01:00:00Z")]},
+            },
+        ]
+
+        # PR A = 4h, PR B = 2h -> median 3.0; the unusable PRs are excluded.
+        self.assertEqual(compute_median_first_review_hours(pr_details), 3.0)
+        self.assertIsNone(compute_median_first_review_hours([]))
+        self.assertIsNone(compute_median_first_review_hours([
+            {
+                "createdAt": "2026-01-01T00:00:00Z",
+                "author": {"login": "alice"},
+                "reviews": {"nodes": [review("alice", "2026-01-01T01:00:00Z")]},
+            },
+        ]))
+
+    # -- Batched GraphQL fetcher ----------------------------------------
+
+    def test_fetch_pr_details_graphql_batches_and_handles_partial_errors(self):
+        pr_items = [
+            self._pr_item("acme", "repo", 1),
+            {"html_url": "https://github.com/acme/repo/pull/2"},
+            self._pr_item("acme", "other", 3, kind="issues"),
+            # Duplicate of PR 1: must not become a fourth lookup.
+            self._pr_item("acme", "repo", 1),
+        ]
+        calls = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            calls.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
+            if len(calls) == 1:
+                # pr1 could not be resolved: partial errors keep pr0.
+                return FakeResponse(payload={
+                    "data": {
+                        "pr0": {"pullRequest": {
+                            "createdAt": "2026-01-01T00:00:00Z",
+                            "additions": 10,
+                            "deletions": 2,
+                        }},
+                        "pr1": {"pullRequest": None},
+                    },
+                    "errors": [{"message": "Could not resolve to a node", "path": ["pr1"]}],
+                })
+            return FakeResponse(payload={
+                "data": {"pr0": {"pullRequest": {"additions": 4, "deletions": 6}}},
+            })
+
+        with (
+            patch.object(github_api, "GITHUB_API", "https://api.github.com"),
+            patch.object(github_api.requests, "post", side_effect=fake_post),
+            patch.object(github_api, "info") as info,
+            patch.object(github_api, "warning") as warning,
+        ):
+            details = github_api.fetch_pr_details_graphql(
+                pr_items, {"Authorization": "token abc"}, batch_size=2,
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["url"], "https://api.github.com/graphql")
+        self.assertEqual(calls[0]["headers"]["Authorization"], "token abc")
+        # First batch resolves PR 1 (REST) and PR 2 (HTML link).
+        self.assertEqual(
+            calls[0]["json"]["variables"],
+            {"o0": "acme", "r0": "repo", "n0": 1, "o1": "acme", "r1": "repo", "n1": 2},
+        )
+        query = calls[0]["json"]["query"]
+        self.assertIn("$o0: String!", query)
+        self.assertIn("$n1: Int!", query)
+        self.assertIn("pr1: repository(owner: $o1, name: $r1)", query)
+        self.assertIn("reviews(first: 20)", query)
+        # Second batch carries only the remaining PR.
+        self.assertEqual(
+            calls[1]["json"]["variables"], {"o0": "acme", "r0": "other", "n0": 3},
+        )
+
+        self.assertEqual([d["additions"] for d in details], [10, 4])
+        self.assertEqual([d["deletions"] for d in details], [2, 6])
+        warning.assert_not_called()
+        # A single summary line, not one per PR.
+        self.assertEqual(info.call_count, 1)
+        self.assertIn("3 PRs via GraphQL", info.call_args.args[0])
+
+        # No PR items at all: no HTTP call is attempted.
+        calls.clear()
+        with patch.object(github_api.requests, "post", side_effect=fake_post):
+            self.assertEqual(github_api.fetch_pr_details_graphql([], {}), [])
+        self.assertEqual(calls, [])
+
+    def test_fetch_pr_details_graphql_retries_on_connection_error_and_rate_limit(self):
+        pr_items = [self._pr_item("acme", "repo", 9)]
+        responses = [
+            requests.exceptions.ConnectionError(
+                ConnectionResetError(54, "Connection reset by peer")
+            ),
+            HeaderedFakeResponse(
+                status_code=429,
+                headers={"Retry-After": "1"},
+                payload={"message": "API rate limit exceeded"},
+            ),
+            FakeResponse(payload={
+                "data": {"pr0": {"pullRequest": {"additions": 3, "deletions": 1}}},
+            }),
+        ]
+
+        def fake_post(*_args, **_kwargs):
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with (
+            patch.object(github_api, "GITHUB_API", "https://api.github.com"),
+            patch.object(github_api.config, "max_retries", 3),
+            patch.object(github_api.requests, "post", side_effect=fake_post),
+            patch.object(github_api.time, "sleep") as sleep,
+            patch.object(github_api, "_reset_session") as reset_session,
+            patch.object(github_api, "info"),
+            patch.object(github_api, "warning") as warning,
+        ):
+            details = github_api.fetch_pr_details_graphql(pr_items, {})
+
+        self.assertEqual([d["additions"] for d in details], [3])
+        self.assertEqual(responses, [])
+        reset_session.assert_called_once()
+        # Backoff after the connection error, then the Retry-After wait.
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 1])
+        warning.assert_not_called()
+
+    def test_fetch_pr_details_graphql_retries_on_http_200_rate_limit_error(self):
+        pr_items = [self._pr_item("acme", "repo", 5)]
+        responses = [
+            HeaderedFakeResponse(payload={
+                "data": None,
+                "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}],
+            }),
+            FakeResponse(payload={
+                "data": {"pr0": {"pullRequest": {"additions": 7, "deletions": 2}}},
+            }),
+        ]
+
+        def fake_post(*_args, **_kwargs):
+            return responses.pop(0)
+
+        with (
+            patch.object(github_api, "GITHUB_API", "https://api.github.com"),
+            patch.object(github_api.config, "max_retries", 3),
+            patch.object(github_api.requests, "post", side_effect=fake_post),
+            patch.object(github_api.time, "sleep"),
+            patch.object(github_api, "info"),
+            patch.object(github_api, "warning") as warning,
+        ):
+            details = github_api.fetch_pr_details_graphql(pr_items, {})
+
+        self.assertEqual([d["additions"] for d in details], [7])
+        self.assertEqual(responses, [])
+        warning.assert_not_called()
+
+    def test_fetch_pr_details_graphql_falls_back_gracefully_on_404(self):
+        pr_items = [
+            self._pr_item("acme", "repo", 1),
+            self._pr_item("acme", "repo", 2),
+        ]
+
+        with (
+            patch.object(github_api, "GITHUB_API", "https://api.github.com"),
+            patch.object(github_api.requests, "post", return_value=FakeResponse(status_code=404)),
+            patch.object(github_api, "info"),
+            patch.object(github_api, "warning") as warning,
+            patch.object(github_api.time, "sleep") as sleep,
+        ):
+            details = github_api.fetch_pr_details_graphql(pr_items, {}, batch_size=1)
+
+        self.assertEqual(details, [])
+        warning.assert_called_once()
+        self.assertIn("404", warning.call_args.args[0])
+        # A 404 is permanent: no retries and no further batches.
+        sleep.assert_not_called()
+
+    # -- Output wiring --------------------------------------------------
+
+    def test_export_excel_includes_pr_size_and_first_review_columns(self):
+        results = [
+            self._user_row("alice", median_pr_size=50, median_first_review_hrs=4.5),
+            self._user_row("bob", median_pr_size=120, median_first_review_hrs=11.5),
+        ]
+        run_teams = OrderedDict([("Platform", ["alice", "bob"])])
+
+        original_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.chdir(tmpdir)
+            try:
+                with patch.object(github_stats, "info"):
+                    output_file = github_stats._export_excel(results, run_teams, "company-c")
+                workbook = load_workbook(os.path.join(tmpdir, output_file))
+            finally:
+                os.chdir(original_cwd)
+
+        sheet = workbook["Platform"]
+        headers = [
+            sheet.cell(row=1, column=col_idx).value
+            for col_idx in range(1, len(COLUMNS) + 1)
+        ]
+        self.assertIn("Median PR Size (lines)", headers)
+        self.assertIn("Median 1st Review (hrs)", headers)
+        self.assertEqual(
+            headers.index("Median PR Size (lines)"),
+            headers.index("Median Merge Time (hrs)") + 1,
+        )
+        self.assertEqual(
+            headers.index("Median 1st Review (hrs)"),
+            headers.index("Median PR Size (lines)") + 1,
+        )
+
+        key_col = {key: col_idx for col_idx, (_, key, _) in enumerate(COLUMNS, 1)}
+
+        def value(row_idx, key):
+            return sheet.cell(row=row_idx, column=key_col[key]).value
+
+        def number_format(row_idx, key):
+            return sheet.cell(row=row_idx, column=key_col[key]).number_format
+
+        # Declared number formats match the metric semantics.
+        self.assertEqual(COLUMN_NUMBER_FORMATS["median_pr_size"], "#,##0")
+        self.assertEqual(COLUMN_NUMBER_FORMATS["median_first_review_hrs"], "#,##0.0")
+        self.assertEqual(number_format(2, "median_pr_size"), "#,##0")
+        self.assertEqual(number_format(2, "median_first_review_hrs"), "#,##0.0")
+        self.assertEqual(value(2, "median_pr_size"), 50)
+        self.assertEqual(value(2, "median_first_review_hrs"), 4.5)
+
+        rows_by_name = {}
+        for row_idx in range(2, sheet.max_row + 1):
+            name = sheet.cell(row=row_idx, column=1).value
+            if name:
+                rows_by_name.setdefault(name, row_idx)
+
+        self.assertIn("TEAM AVERAGE", rows_by_name)
+        total_row = rows_by_name["TEAM TOTAL"]
+        avg_row = rows_by_name["TEAM AVERAGE"]
+
+        # Both metrics are averages, never sums.
+        self.assertIn("median_pr_size", TEAM_AVG_KEYS)
+        self.assertIn("median_first_review_hrs", TEAM_AVG_KEYS)
+        self.assertNotIn("median_pr_size", TEAM_TOTAL_KEYS)
+        self.assertNotIn("median_first_review_hrs", TEAM_TOTAL_KEYS)
+        self.assertEqual(value(avg_row, "median_pr_size"), 85.0)
+        self.assertEqual(value(avg_row, "median_first_review_hrs"), 8.0)
+        self.assertEqual(number_format(avg_row, "median_pr_size"), "#,##0")
+        self.assertEqual(number_format(avg_row, "median_first_review_hrs"), "#,##0.0")
+        # Blank on TEAM TOTAL (openpyxl round-trips "" as None).
+        self.assertIn(value(total_row, "median_pr_size"), ("", None))
+        self.assertIn(value(total_row, "median_first_review_hrs"), ("", None))
+
+        expected_ref = f"A1:{get_column_letter(len(COLUMNS))}{len(results) + 1}"
+        self.assertEqual(sheet.auto_filter.ref, expected_ref)
+        self.assertNotIn("TEAM TOTAL", sheet.auto_filter.ref)
+        self.assertNotIn("TEAM AVERAGE", sheet.auto_filter.ref)
+
+    def test_console_tables_show_first_review_and_pr_size(self):
+        rows = [self._user_row("alice", median_pr_size=50, median_first_review_hrs=4.5)]
+        with patch("output.info") as info:
+            print_console_tables(rows)
+
+        lines = [call.args[0] for call in info.call_args_list]
+        self.assertTrue(any("1st Review" in line for line in lines), lines)
+        self.assertTrue(any("PR Size" in line for line in lines), lines)
+        self.assertTrue(any("4.5h" in line for line in lines), lines)
+        self.assertTrue(any("50" in line for line in lines), lines)
+
+    def test_print_user_summary_reports_first_review_and_pr_size(self):
+        row = self._user_row(
+            "alice", median_pr_size=50, median_first_review_hrs=4.5, active_repos=3,
+        )
+        with patch.object(github_stats, "info") as info:
+            github_stats._print_user_summary(row)
+
+        lines = [call.args[0] for call in info.call_args_list]
+        self.assertTrue(any("1st review: 4.5h" in line for line in lines), lines)
+        self.assertTrue(any("PR size: 50 lines" in line for line in lines), lines)
+
+        # Missing details fall back to N/A instead of breaking the line.
+        row["median_pr_size"] = None
+        row["median_first_review_hrs"] = None
+        with patch.object(github_stats, "info") as info:
+            github_stats._print_user_summary(row)
+        lines = [call.args[0] for call in info.call_args_list]
+        self.assertTrue(any("1st review: N/A" in line for line in lines), lines)
+        self.assertTrue(any("PR size: N/A" in line for line in lines), lines)
+
+    def test_collect_user_stats_passes_graphql_details_into_metrics(self):
+        pr_details = [
+            {"createdAt": "2026-01-01T00:00:00Z", "additions": 20, "deletions": 0},
+            {"createdAt": "2026-01-01T00:00:00Z", "additions": 60, "deletions": 0},
+        ]
+        pr_item = self._pr_item("acme", "repo", 1)
+
+        with (
+            patch.object(github_stats, "info"),
+            patch.object(
+                github_stats, "_collect_api_data",
+                return_value=(1, [pr_item], [], [], [], 1, [], 0, 0),
+            ),
+            patch.object(github_stats, "_process_commits", return_value=([], 0)),
+            patch.object(
+                github_stats, "fetch_pr_details_graphql", return_value=pr_details,
+            ) as fetch_details,
+            patch.object(github_stats, "_print_user_summary"),
+        ):
+            row = github_stats._collect_user_stats(
+                "alice", 1, 1, "2026-01-01", "2026-01-31",
+                datetime(2026, 1, 1), datetime(2026, 1, 31), 22, {}, "acme",
+            )
+
+        fetch_details.assert_called_once()
+        self.assertEqual(fetch_details.call_args.args[0], [pr_item])
+        self.assertEqual(row["median_pr_size"], 40)
+        self.assertIsNone(row["median_first_review_hrs"])
+
+        # No merged PRs: GraphQL is skipped entirely and the columns stay N/A.
+        with (
+            patch.object(github_stats, "info"),
+            patch.object(
+                github_stats, "_collect_api_data",
+                return_value=(0, [], [], [], [], 0, [], 0, 0),
+            ),
+            patch.object(github_stats, "_process_commits", return_value=([], 0)),
+            patch.object(github_stats, "fetch_pr_details_graphql") as fetch_details,
+            patch.object(github_stats, "_print_user_summary"),
+        ):
+            row = github_stats._collect_user_stats(
+                "bob", 1, 1, "2026-01-01", "2026-01-31",
+                datetime(2026, 1, 1), datetime(2026, 1, 31), 22, {}, "acme",
+            )
+
+        fetch_details.assert_not_called()
+        self.assertIsNone(row["median_pr_size"])
+        self.assertIsNone(row["median_first_review_hrs"])
 
 
 if __name__ == "__main__":

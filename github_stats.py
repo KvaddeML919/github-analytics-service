@@ -7,7 +7,7 @@ import re
 import sys
 from collections import OrderedDict
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import requests
@@ -31,6 +31,7 @@ from github_api import (
     get_reviews_given,
     get_prs_commented_on,
     fetch_pr_branch_commits,
+    fetch_pr_details_graphql,
     set_api_base,
 )
 from metrics import (
@@ -38,6 +39,8 @@ from metrics import (
     parse_iso,
     compute_avg_merge_hours,
     compute_median_merge_hours,
+    compute_median_pr_size,
+    compute_median_first_review_hours,
     compute_active_weeks,
     compute_coding_day_stats,
     compute_weekend_commits,
@@ -569,13 +572,16 @@ def _compute_user_metrics(
     pr_count: int, merged_count: int, merged_items: List[GitHubItem],
     all_commit_items: List[CommitItem], total_commit_count: int,
     working_days: int, since: datetime, end: datetime,
-    reviews_given: int, prs_commented: int
+    reviews_given: int, prs_commented: int,
+    pr_details: Optional[List[Dict[str, Any]]] = None,
 ) -> UserRow:
     """Compute derived metrics from API data."""
     prs_per_wd = round(pr_count / working_days, 2) if working_days else 0
     merge_rate = min(round(merged_count / pr_count * 100, 1), 100.0) if pr_count else 0.0
     avg_merge_hrs = compute_avg_merge_hours(merged_items)
     median_merge_hrs = compute_median_merge_hours(merged_items)
+    median_pr_size = compute_median_pr_size(pr_details or [])
+    median_first_review_hrs = compute_median_first_review_hours(pr_details or [])
     avg_coding_days, total_coding_days = compute_coding_day_stats(
         all_commit_items, since.date(), end.date(),
     )
@@ -598,6 +604,8 @@ def _compute_user_metrics(
         "merge_rate_pct": merge_rate,
         "avg_merge_time_hrs": avg_merge_hrs,
         "median_merge_time_hrs": median_merge_hrs,
+        "median_pr_size": median_pr_size,
+        "median_first_review_hrs": median_first_review_hrs,
         "total_commits": total_commit_count,
         "commits_per_coding_day": commits_per_cd,
         "avg_coding_days_per_week": avg_coding_days,
@@ -636,10 +644,14 @@ def _collect_user_stats(
         commit_items, headers, username, since, end
     )
 
+    # PR size and first-review details come from batched GraphQL lookups.
+    pr_details = fetch_pr_details_graphql(merged_items, headers) if merged_items else []
+
     # Compute metrics
     metrics = _compute_user_metrics(
         pr_count, merged_count, merged_items, all_commit_items, total_commit_count,
-        working_days, since, end, reviews_given, prs_commented
+        working_days, since, end, reviews_given, prs_commented,
+        pr_details=pr_details,
     )
 
     # Add username to result
@@ -733,6 +745,8 @@ def _print_user_summary(r: UserRow) -> None:
           f"| Weekend commits: {r['weekend_commits']}")
     info(f"  Quality:   Merge time: {_v(r['avg_merge_time_hrs'], 'h')} avg / "
           f"{_v(r['median_merge_time_hrs'], 'h')} median "
+          f"| 1st review: {_v(r.get('median_first_review_hrs'), 'h')} "
+          f"| PR size: {_v(r.get('median_pr_size'), ' lines')} "
           f"| Active repos: {r['active_repos']}")
     info(f"  Collab:    Reviews: {r['reviews_given']} "
           f"| PRs commented: {r['prs_commented_on']}")
