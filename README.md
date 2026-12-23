@@ -151,6 +151,67 @@ The report window is an inclusive range of calendar dates ending yesterday, calc
 </details>
 
 <details>
+<summary><strong>How to Interpret the Data (Reading the Report)</strong></summary>
+
+Think of this report as a **team health diagnostic**, not an individual scorecard. Most numbers only tell a real story when read *together*.
+
+### 1. PR Flow & Speed — *How smoothly does work ship?*
+
+```text
+PR Opened ───[ Median 1st Review ]───► 1st Human Review ───[ Review & Rework ]───► Merged
+          ◄────────────────────────── Median Merge Time ──────────────────────────►
+```
+
+- **Total PRs, PRs / Working Day, Merged PRs, Merge Rate %**
+  - Shows shipping volume and completion rate.
+  - A healthy **Merge Rate %** is typically **80–95%** over 90–365 days. Note that PRs opened in the last few days of the window haven't had time to merge yet, so shorter windows (e.g., 14 days) naturally look slightly lower.
+  - **Low Merge Rate % (<70%)** over a long window can mean abandoned experiments, unclear requirements, or PRs sitting open indefinitely.
+- **Avg Merge Time vs. Median Merge Time (hrs)**
+  - **Median (P50)** is the typical PR (half merged faster, half slower). **Avg (mean)** gets dragged up by outliers.
+  - *Example:* 9 PRs merged in 4h + 1 stale PR open for 500h → **Median = 4.5h**, **Avg = 53.8h**.
+  - **Low Median + High Avg:** Day-to-day flow is healthy, just a handful of stale or early Draft PRs sitting open for weeks.
+  - **High Median + High Avg:** *Most* PRs are slow — look at **Median 1st Review** and **Median PR Size** to see why.
+- **Median 1st Review (hrs) — *Pickup Time***
+  - Measures how long a PR waits before a human teammate reviews it (bots, self-reviews, and pending drafts are ignored).
+  - **High 1st Review + High Merge Time:** PRs are sitting untouched in the review queue → check reviewer overload, Slack alerts, or PR assignment habits.
+  - **Low 1st Review (e.g., 2h) + High Merge Time (e.g., 48h):** Teammates respond quickly, so the delay happens *after* first review → check PR size, heavy back-and-forth rework, or slow/flaky CI.
+- **Median PR Size (lines)**
+  - Median `additions + deletions` across merged PRs. Smaller PRs (e.g., **<200–400 lines**) get reviewed faster and carry lower bug risk.
+  - **Large Median PR Size + Slow 1st Review / Merge Time:** Reviewers are avoiding huge diffs — breaking work into smaller PRs is usually the fastest lever to speed up a team.
+
+### 2. Coding Rhythm & Workload — *Is the pace steady and sustainable?*
+
+- **Total Commits & Commits / Day**
+  - Directional activity indicator only — **do not treat commit count as a productivity ranking**. Two equally strong engineers can differ by 5× purely from Git habits (committing every small save vs. squashing locally). Also note that squash- and rebase-merged PRs can slightly inflate commit counts because branch SHAs and main-branch SHAs differ.
+- **Coding Days / Week & Active Weeks**
+  - **Coding Days / Week** follows Appfire Flow's formula (zero-commit weeks are excluded so PTO doesn't distort normal working rhythm). Around **3.5–4.5** is typical for hands-on engineers (lower is normal for tech leads/managers spending time on design, reviews, and planning).
+  - Always read it next to **Active Weeks** (e.g., `48/52` vs. `4/52`) — `4.0 coding days/week` across `4/52` weeks means someone only committed during 4 weeks of the year (onboarding, leave, or mostly non-coding work).
+- **Weekend Commits**
+  - A **burnout / sustainability signal**, not a badge of honor. Occasional weekend commits happen around releases, but sustained high weekend commits across a team can point to unrealistic deadlines, on-call toil, or after-hours crunch.
+- **Active Repos**
+  - Measures **breadth / context-switching**. High Active Repos is normal for platform/infra/staff engineers; for a product engineer, touching 20+ repos alongside slow merge times can signal excessive context-switching.
+
+### 3. Collaboration — *Who is unblocking the team?*
+
+- **Reviews Given & PRs Commented On**
+  - Highlights **team multipliers** — senior engineers and tech leads often have fewer authored PRs but very high Reviews Given because they spend their time unblocking everyone else.
+  - **Healthy balance:** Compare Reviews Given to Total PRs across the team. If 1–2 people are doing 60%+ of all reviews, you have a **bus-factor / review bottleneck** (and those people are usually why **Median 1st Review** spikes when they go on PTO).
+  - *Caveat:* On short lookbacks (14–30 days), reviews on PRs created before the window aren't included; on 90–365 day runs this effect is minor.
+
+### 4. Reading `TEAM TOTAL` vs. `TEAM AVERAGE`
+
+- **`TEAM TOTAL`** gives the real team-wide scale (summed PRs, commits, reviews, weekend commits) and the **volume-weighted Merge Rate %** (`total merged ÷ total PRs`). Use this when reporting team output or overall merge rate.
+- **`TEAM AVERAGE`** is the unweighted mean per member (`N/A` omitted). Useful for seeing a typical individual's numbers, though a member with 2 PRs counts equally with a member with 200 PRs.
+
+### 5. Guardrails (What *Not* to Do)
+
+- **Never judge an engineer from one column.** Low PR count + high Reviews Given often describes your strongest tech lead.
+- **Watch for Draft PRs & unlinked Git emails.** Opening early Draft PRs increases elapsed Merge Time even though it's a good engineering habit; committing with a local Git email not linked to GitHub causes commit metrics to undercount.
+- **Use numbers to ask questions, not set quotas.** Good question: *"Our Median 1st Review jumped to 28h — are PRs too big or do we need a review rotation?"* Bad target: *"Everyone must hit 10 commits/day."*
+
+</details>
+
+<details>
 <summary><strong>Advanced: Multiple Organizations, GitHub Enterprise &amp; CLI Usage</strong></summary>
 
 ### Multiple Organization Profiles
