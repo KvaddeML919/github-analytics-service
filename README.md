@@ -1,147 +1,110 @@
 # GitHub Team Stats
 
-A command-line tool that collects GitHub pull request, commit, review, and repository metrics for configured team members. It prints a summary and exports an Excel workbook.
-
-Works on **macOS** and **Windows**.
+Generates a pull request, commit, and code-review report for your GitHub team and exports it to an Excel spreadsheet (`.xlsx`). Works on **macOS** and **Windows**.
 
 ---
 
-## Prerequisites
+## Before You Start
 
-| Requirement | macOS | Windows |
-|---|---|---|
-| **Python 3.9+** | Usually pre-installed or from [python.org](https://www.python.org/downloads/) | Install from [python.org](https://www.python.org/downloads/) — check **"Add python.exe to PATH"** |
-| **Git** | `xcode-select --install` or [git-scm.com](https://git-scm.com) | [Git for Windows](https://git-scm.com/download/win) |
-| **GitHub token** | Classic PAT with `repo` + `read:org` (see Step 1) | Same |
+Make sure you have:
 
-Install folder (both platforms): **`~/github-analytics-service`** (Mac) or **`%USERPROFILE%\github-analytics-service`** (Windows).
+- **Python 3.9+** — Usually pre-installed on Mac; on Windows download from [python.org](https://www.python.org/downloads/) and check **"Add python.exe to PATH"**.
+- **Git** — On Mac run `xcode-select --install` if prompted; on Windows download [Git for Windows](https://git-scm.com/download/win).
+- **A GitHub account** with access to your organization's repositories.
 
 ---
 
-## Quick Start (5 minutes)
+## Step 1 — Create a GitHub Token (2 minutes)
 
-### Step 1 — Create a GitHub Token
+The tool needs a token to read your team's GitHub activity. Your token is **never saved to disk** — you paste it each time you run a report.
 
-You need a **Classic Personal Access Token** to access your org's data.
-
-1. Go to https://github.com/settings/tokens → **Generate new token (classic)**
-2. Check these scopes:
-   - **`repo`** (the top-level checkbox — not just sub-scopes)
+1. Open [github.com/settings/tokens](https://github.com/settings/tokens) and click **Generate new token → Generate new token (classic)**.
+2. Check two boxes:
+   - **`repo`** *(check the top-level `repo` box)*
    - **`read:org`**
-3. Click **Generate token** and copy it
+3. Click **Generate token** and copy it somewhere handy (e.g., your password manager).
 
-**If your org uses SAML SSO** (most enterprise orgs):
+> **Note:** If your company uses SAML SSO for GitHub, click **Configure SSO** next to your new token and click **Authorize** for your org. If your org blocks Classic tokens, you can use a **Fine-Grained PAT** with read access to org repos/PRs instead.
 
-4. On the same tokens page, click **Configure SSO** next to your new token
-5. Click **Authorize** for your organization
+---
 
-> Without SSO authorization the tool will run but return zero results.
+## Step 2 — Install & Set Up Your First Team (3 minutes)
 
-### Step 2 — Install
+Pick your platform below, open the terminal app, and paste the command:
 
-#### macOS
+<details>
+<summary><strong>macOS install command</strong></summary>
 
-Open **Terminal** (Spotlight → type "Terminal") and paste:
+Open **Terminal** (press `Cmd + Space`, type `Terminal`, press Enter) and paste:
 
 ```bash
 curl -O https://raw.githubusercontent.com/KvaddeML919/github-analytics-service/main/install.sh && bash install.sh
 ```
 
-#### Windows
+</details>
 
-Open **PowerShell** (Start → type "PowerShell") and paste:
+<details>
+<summary><strong>Windows install command</strong></summary>
+
+Open **PowerShell** (Start menu → type `PowerShell`) and paste:
 
 ```powershell
 Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force
 irm https://raw.githubusercontent.com/KvaddeML919/github-analytics-service/main/install.ps1 | iex
 ```
 
-If your company blocks `irm | iex`, download and run instead:
+If your company blocks `irm | iex`, run these two lines instead:
 
 ```powershell
 curl -o install.ps1 https://raw.githubusercontent.com/KvaddeML919/github-analytics-service/main/install.ps1
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-The installer will ask you a few things:
+</details>
 
-| Prompt | What to enter |
+The installer will ask you 5 simple questions:
+
+| Prompt | What to type |
 |---|---|
-| **Organization name** | Your GitHub org (e.g. `my-company`) |
-| **GitHub API base URL** | Press Enter for GitHub.com, or enter your Enterprise API URL, such as `https://github.example.com/api/v3` |
-| **Team name** | A label for each team (e.g. `Backend`, `Payments`) |
-| **Usernames** | GitHub usernames of team members, one at a time |
+| **GitHub organization name** | Just the org name from your GitHub URL — e.g. if your repos are at `github.com/my-company/...`, type `my-company` *(not the full URL)*. |
+| **GitHub API base URL** | Just press **Enter** for normal GitHub.com *(only type a URL if your company uses self-hosted GitHub Enterprise)*. |
+| **Team name** | Any name you like, e.g. `Payments`. |
+| **Username** | Each teammate's **GitHub handle** (e.g. `jsmith` — *not* their email or full name), one per line. Press **Enter on a blank line** when finished with that team, then **Enter again** when finished adding teams. |
+| **Add another organization profile?** | Press **Enter** (`N`) unless you track teams across multiple GitHub orgs. |
 
-After the first organization and teams are set up, the installer asks whether you want to add another organization profile. For each additional profile, enter a local profile name, organization name, API base URL, and teams. The token is not requested during installation because it is never saved; the desktop shortcut requests the token securely when you run a selected profile.
-
-Press Enter on an empty line to move to the next team or finish.
-
-When done, you'll see:
-
+**Example of what that looks like:**
+```text
+Enter the GitHub organization name: my-company
+GitHub API base URL [https://api.github.com]:          <-- press Enter
+  Team name (empty to finish adding teams): Payments
+      Username (empty to finish this team): alice
+      Username (empty to finish this team): bob
+      Username (empty to finish this team):            <-- press Enter (done with Payments)
+  Team name (empty to finish adding teams):            <-- press Enter (done with teams)
+Add another organization profile? [y/N]:               <-- press Enter
 ```
-=========================================
-  Installation complete!
-=========================================
 
-  To run:  Double-click the shortcut on your Desktop
-```
-
-| Platform | Desktop shortcut |
-|---|---|
-| macOS | **GitHub Stats** |
-| Windows | **GitHub Stats.bat** |
-
-### Step 3 — Run
-
-Double-click the desktop shortcut (**GitHub Stats** on Mac, **GitHub Stats.bat** on Windows).
-
-The tool will prompt you for:
-
-1. **Which organization profile** — when multiple profiles were installed
-2. **Your GitHub token** — paste the token for the selected server and organization
-3. **Which team** — run for all teams or pick one
-4. **Lookback period** — how many days back (default: 90)
-
-It then fetches data from GitHub and prints results to the terminal. When finished, it also saves an Excel file named `github_stats_<profile>_YYYYMMDD_HHMMSS.xlsx` (for example `github_stats_company-a_20260101_093000.xlsx`) in the current working directory — your install folder when launched from the desktop shortcut.
-
-For a GitHub Enterprise Server installation, enter the server's API base URL when the installer asks. For example, if the organization page is `https://github.example.com/tc`, enter `https://github.example.com/api/v3` and enter `tc` as the organization name. Do not enter the organization web page URL as the API base.
+When it finishes, you'll have a **GitHub Stats** shortcut right on your Desktop.
 
 ---
 
-### Multiple Organizations
+## Step 3 — Run a Report
 
-Each organization profile lives in `profiles/<profile-name>/` and contains `org.txt` and `team.txt`. Profile names are local labels. GitHub.com uses its API by default; for GitHub Enterprise, add `api.txt` with the HTTPS API base URL (for example, `https://github.example.com/api/v3`). Put only the organization name, not its web URL, in `org.txt`.
+1. Double-click **GitHub Stats** on your Desktop (`GitHub Stats.bat` on Windows).
+2. Paste your GitHub token *(nothing appears on screen while pasting — that's normal for security; just press Enter)*.
+3. Pick a team (or `0` for all teams) and enter how many days back to look *(press Enter for the default `90` days)*.
 
-```bash
-mkdir -p ~/github-analytics-service/profiles/company-a ~/github-analytics-service/profiles/company-b
-printf 'company-a\n' > ~/github-analytics-service/profiles/company-a/org.txt
-printf 'company-b\n' > ~/github-analytics-service/profiles/company-b/org.txt
-```
-
-Tokens are not saved. Set `GITHUB_TOKEN_<PROFILE>` (uppercase the profile name and replace punctuation with `_`) or enter it when prompted. For example:
-
-```bash
-export GITHUB_TOKEN_COMPANY_A='token-for-company-a'
-export GITHUB_TOKEN_ENTERPRISE_TC='token-for-enterprise-tc'
-```
-
-Run a profile explicitly, or omit `--profile` to choose interactively:
-
-```bash
-cd ~/github-analytics-service
-python3 github_stats.py --profile company-a 90
-python3 github_stats.py --profile company-b 90
-```
-
-The original root-level `org.txt`, `team.txt`, and `GITHUB_TOKEN` configuration is supported as the `default` profile.
+When it finishes, it prints a summary table and saves an Excel file (`github_stats_<profile>_YYYYMMDD_HHMMSS.xlsx`) inside your install folder:
+- **macOS:** `~/github-analytics-service` *(Finder → Go → Go to Folder → `~/github-analytics-service`)*
+- **Windows:** `%USERPROFILE%\github-analytics-service`
 
 ---
 
-## Team File Format
+## Adding or Removing Team Members Later
 
-Edit `team.txt` in your install folder to add or remove members:
+Open `team.txt` inside your install folder using **TextEdit** (Mac) or **Notepad** (Windows), edit the GitHub usernames, and save:
 
-```
+```text
 [Payments]
 alice
 bob
@@ -151,47 +114,82 @@ carol
 dave
 ```
 
-Each `[TeamName]` header starts a group. Run one team or all teams; usernames before the first header go into `Ungrouped`.
+Each `[TeamName]` header starts a team (and gets its own tab in Excel). Put one GitHub username per line.
 
 ---
 
-## Metrics Reference
+## Reference & Advanced Options
 
-The report window is an inclusive range of calendar dates ending yesterday, calculated in **MYT (UTC+8)**. GitHub PR searches use date-only `created` ranges; commit timestamps are converted to MYT and filtered locally. Commit dates use the Git author timestamp, not the push or merge date.
+<details>
+<summary><strong>What Each Metric Means (Metrics Reference)</strong></summary>
 
-| Report column | Exactly what it measures |
+The report window is an inclusive range of calendar dates ending yesterday, calculated in **MYT (UTC+8)**. GitHub PR searches use date-only `created` ranges; commit timestamps are converted to MYT and filtered locally using the Git author timestamp (not the push or merge date).
+
+| Report column | What it measures |
 |---|---|
-| **Total PRs** | PRs authored by the member in the organization and created within the window, regardless of whether they are open, closed, or merged. |
-| **PRs / Working Day** | Total PRs divided by Monday-Friday dates in the window. Public holidays are still counted as working days. |
-| **Merged PRs** | In-window PRs that are merged when the report runs. This is current status, not PRs whose merge date falls in the window. |
-| **Merge Rate %** | Merged PRs divided by Total PRs. The share of this window's PRs that are merged as of right now. |
-| **Avg Merge Time (hrs)** | Mean of `merged_at - created_at` for merged PRs created in the window. It is elapsed calendar time; no eligible PRs yields `N/A`. |
-| **Median Merge Time (hrs)** | Median of the same merge durations. Half of merged PRs are faster than this value, so one PR left open for weeks does not distort it the way it distorts the average. No eligible PRs yields `N/A`. |
-| **Total Commits** | Unique fetched commit SHAs with zero or one parent and an author date in the window. Search results and PR branches are combined to capture commits from squash-merged and open PRs. |
-| **Commits / Day** | Total Commits divided by the number of days with at least one commit. This is commits per *active* day, not per calendar day. |
-| **Coding Days / Week** | Active commit dates normalized to a 7-day week; weekends count, zero-commit weeks are omitted, and partial window weeks are normalized. No commits yields `N/A`. |
-| **Active Weeks** | Weeks with at least one non-merge commit out of the ISO calendar weeks the window touches, shown as `active/total` (for example `3/13`). An empty week still counts toward the total, so `13/13` means every week of the window had a commit. |
-| **Weekend Commits** | Unique non-merge commits whose author date in MYT falls on Saturday or Sunday within the window. |
-| **Active Repos** | Distinct repositories represented in the collected commit data. Merge commits and records without an author date can make a repository active even though they are excluded from commit counts or day-based metrics. |
-| **Reviews Given** | Number of PRs created in the window on which GitHub identifies the member as a reviewer. It counts PRs, not review submissions, and the review itself may be outside the window. |
-| **PRs Commented On** | Number of other authors' PRs created in the window on which GitHub identifies the member as a commenter. It counts PRs, not comments, and the comment itself may be outside the window. |
+| **Total PRs** | PRs authored by the member in the org and created in the window (open, closed, or merged). |
+| **PRs / Working Day** | Total PRs divided by Mon–Fri dates in the window (public holidays still count as weekdays). |
+| **Merged PRs** | In-window PRs that are merged when the report runs (current status, not merge date). |
+| **Merge Rate %** | Merged PRs divided by Total PRs (capped at 100%). |
+| **Avg Merge Time (hrs)** | Mean elapsed calendar hours (`merged_at - created_at`) for merged PRs created in the window. `N/A` if none. |
+| **Median Merge Time (hrs)** | Median (P50) of the same merge durations — not skewed by one PR left open for weeks. `N/A` if none. |
+| **Total Commits** | Unique non-merge commit SHAs (0 or 1 parent) authored in the window, combining commit search and PR branches (to include squash-merged and open PRs). |
+| **Commits / Day** | Total Commits divided by days with at least one commit (commits per *active* day, not calendar day). |
+| **Coding Days / Week** | Active commit dates normalized to a 7-day week (Appfire Flow formula: weekends count, zero-commit weeks are omitted, partial weeks are normalized). `N/A` if none. |
+| **Active Weeks** | ISO calendar weeks with at least one non-merge commit out of all ISO weeks touched by the window, shown as `active/total` (e.g., `12/13`). |
+| **Weekend Commits** | Unique non-merge commits authored on Saturday or Sunday (MYT) within the window. |
+| **Active Repos** | Distinct repositories represented in the member's collected commit records (includes merge commits). |
+| **Reviews Given** | In-window PRs on which GitHub identifies the member as a reviewer (counts PRs, not individual review rounds). |
+| **PRs Commented On** | Other authors' in-window PRs on which the member commented (counts PRs, not comment count). |
 
-The team-average row is the arithmetic mean of each member's displayed metric; it is not recalculated from team totals. `N/A` values are omitted from that average.
+- **TEAM TOTAL row:** Sums **Total PRs**, **Merged PRs**, **Total Commits**, **Weekend Commits**, **Reviews Given**, and **PRs Commented On** across the team. Its **Merge Rate %** is *volume-weighted* (`total merged / total PRs`). Non-additive columns are left blank.
+- **TEAM AVERAGE row:** Arithmetic mean of each member's displayed metric (`N/A` values omitted).
+- **GitHub API limits:** GitHub Search caps any single query at 1,000 items, and any single PR's commits endpoint at 250 commits. For date-bounded searches (merged/unmerged PRs and commits), the tool automatically splits the date range whenever a query exceeds 1,000 results so 365-day runs don't silently truncate. Warnings are printed if a single day exceeds 1,000 results, if a PR hits the 250-commit cap, or if a PR request fails after retries.
 
-The `TEAM TOTAL` row sits above the team-average row and is fully additive: **Total PRs**, **Merged PRs**, **Total Commits**, **Weekend Commits**, **Reviews Given**, and **PRs Commented On** are sums across members. Its **Merge Rate %** is *volume-weighted* — total merged PRs divided by total PRs — not the average of member rates, so one member with many PRs is not outvoted by a member with a few. Non-additive columns are left blank on that row.
+</details>
 
-Records with no author date can affect Total Commits and Active Repos, but cannot be assigned to a coding day or weekend. `N/A` means a metric cannot be calculated, such as average merge time with no merged PRs or coding days per week with no commits.
+<details>
+<summary><strong>Advanced: Multiple Organizations, GitHub Enterprise &amp; CLI Usage</strong></summary>
 
-GitHub Search returns at most 1,000 items per query, and GitHub also caps any single PR's commit list at 250. Date-bounded searches (merged/unmerged PRs and in-window commits) now bisect the date range automatically: when a query returns more than 1,000 results, the window is split in half and each half is queried separately, recursively, until every slice fits under the cap. The 1,000-result warning therefore only appears for a single day that alone exceeds the cap; metrics based on fetched items may then be incomplete. If a PR-branch request fails, a warning is printed and that PR's commit data may be partial.
+### Multiple Organization Profiles
+- Your first org uses root-level `org.txt`, `team.txt` (and optional `api.txt`) as the `default` profile.
+- Additional orgs live under `profiles/<profile-name>/` containing `org.txt`, `team.txt`, and (for GitHub Enterprise only) `api.txt`.
+- You can add profiles either by re-running the installer and answering `y` to *"Add another organization profile?"*, or by creating the folder manually:
 
----
+```bash
+mkdir -p ~/github-analytics-service/profiles/company-b
+printf 'company-b\n' > ~/github-analytics-service/profiles/company-b/org.txt
+```
 
-## Troubleshooting
+### GitHub Enterprise Server (GHES)
+- Put the **API base URL** — *not* the org web page URL — in `api.txt` (or enter it when the installer prompts for `GitHub API base URL`).
+- Example: if your org page is `https://github.example.com/tc`, enter:
+  - **Organization name:** `tc`
+  - **GitHub API base URL:** `https://github.example.com/api/v3`
 
-| Problem | Solution |
+### Running from the Command Line & Environment Variables
+Tokens are never saved, but you can pass one via environment variable `GITHUB_TOKEN_<PROFILE>` (profile name uppercased, punctuation replaced with `_`; legacy `GITHUB_TOKEN` works for `default`):
+
+```bash
+export GITHUB_TOKEN_COMPANY_B='your-token'
+cd ~/github-analytics-service
+python3 github_stats.py --profile company-b 90
+```
+
+Omit `--profile` to pick interactively.
+
+</details>
+
+<details>
+<summary><strong>Troubleshooting</strong></summary>
+
+| Problem | What to check |
 |---|---|
-| Token invalid, missing scopes, or no org access | Check `repo` and `read:org` scopes and authorize the token for SAML SSO if required. |
-| Organization not found | Check the organization name in the selected profile's `org.txt`. |
-| All results are zero | Check the selected profile, member usernames, token scopes, and SSO authorization. |
-| Missing `requests` or `openpyxl` | From the install directory, run `python3 -m pip install -r requirements.txt` (Mac) or `python -m pip install -r requirements.txt` (Windows). |
-| Rate limit or slow run | Wait and retry, shorten the lookback, or run a smaller team. |
+| **Cannot access organization (HTTP 403)** | Read the `GitHub says:` line printed by the tool. Common causes: org SAML SSO not authorized, Classic PATs disabled by org policy (try a Fine-Grained PAT), IP allow list (connect to corporate VPN), or exhausted rate limit. |
+| **Token missing scopes** | Ensure your Classic PAT has top-level `repo` plus `read:org` (or `write:org`/`admin:org`). |
+| **Organization not found (404)** | Check `org.txt` (or `profiles/<name>/org.txt`) — it must contain only the org slug (e.g. `my-company`), not a full URL. |
+| **All results are zero** | Double-check GitHub usernames (handles, not emails), the selected profile/org, and repo access. |
+| **Missing `requests` or `openpyxl`** | Open Terminal/PowerShell, `cd` to the install folder, and run `python3 -m pip install -r requirements.txt` (or `python -m pip install -r requirements.txt` on Windows). |
+| **Rate limit or slow 365-day run** | The tool automatically backs off and retries rate limits and connection resets; for large teams over 365 days, allow extra time or run one team at a time. |
+
+</details>
