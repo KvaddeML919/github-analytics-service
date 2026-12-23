@@ -1,14 +1,21 @@
 import os
+import tempfile
 import time
 import unittest
+from collections import OrderedDict
 from datetime import date
+from datetime import datetime
 from unittest.mock import patch
 
 import requests
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
 
 import github_api
 import github_stats
+from metrics import compute_avg_merge_hours
 from metrics import compute_coding_day_stats, compute_weekend_commits
+from output import COLUMNS
 from output import print_console_tables
 
 
@@ -508,6 +515,141 @@ class RateLimitAndRetryRegressionTests(unittest.TestCase):
             any("acme/repo#42" in message for message in cap_messages),
             cap_messages,
         )
+
+
+class BugfixRegressionTests(unittest.TestCase):
+    """Regressions for the List A safe bugfixes."""
+
+    @staticmethod
+    def _commit(sha, author_date="2026-01-15T10:00:00+08:00", parents=None):
+        return {
+            "sha": sha,
+            "commit": {"author": {"date": author_date}},
+            "parents": parents if parents is not None else [{"sha": "parent-1"}],
+        }
+
+    @staticmethod
+    def _user_row(username, commits=0):
+        row = {key: 0 for _, key, _ in COLUMNS}
+        row["username"] = username
+        row["total_commits"] = commits
+        row["avg_merge_time_hrs"] = None
+        row["avg_coding_days_per_week"] = None
+        return row
+
+    def test_process_commits_deduplicates_duplicate_search_shas(self):
+        commit_items = [
+            self._commit("sha-a"),
+            self._commit("sha-a"),
+            self._commit("sha-b"),
+        ]
+
+        with patch.object(github_stats, "fetch_pr_branch_commits", return_value=[]):
+            all_commits, total_count = github_stats._process_commits(
+                [], [], [], [], commit_items, {}, "alice",
+                datetime(2026, 1, 1), datetime(2026, 1, 31),
+            )
+
+        self.assertEqual([c["sha"] for c in all_commits], ["sha-a", "sha-b"])
+        self.assertEqual(total_count, 2)
+
+    def test_export_excel_deduplicates_team_members_and_sanitizes_sheet_title(self):
+        results = [
+            self._user_row("alice", commits=7),
+            self._user_row("bob", commits=3),
+        ]
+        run_teams = OrderedDict([("Payments/Core:v1", ["alice", "alice", "bob"])])
+
+        original_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.chdir(tmpdir)
+            try:
+                with patch.object(github_stats, "info"):
+                    output_file = github_stats._export_excel(results, run_teams, "company-a")
+                workbook = load_workbook(os.path.join(tmpdir, output_file))
+            finally:
+                os.chdir(original_cwd)
+
+        self.assertEqual(workbook.sheetnames, ["Payments-Core-v1"])
+        sheet = workbook["Payments-Core-v1"]
+
+        usernames = [
+            sheet.cell(row=row_idx, column=1).value
+            for row_idx in range(2, sheet.max_row + 1)
+        ]
+        self.assertEqual(usernames.count("alice"), 1)
+        self.assertEqual(usernames[:2], ["alice", "bob"])
+        self.assertIn("TEAM AVERAGE", usernames)
+
+        expected_ref = f"A1:{get_column_letter(len(COLUMNS))}{len(results) + 1}"
+        self.assertEqual(sheet.auto_filter.ref, expected_ref)
+        self.assertNotIn("TEAM AVERAGE", sheet.auto_filter.ref)
+
+    def test_compute_avg_merge_hours_skips_missing_or_malformed_timestamps(self):
+        merged_items = [
+            # Missing created_at.
+            {"pull_request": {"merged_at": "2026-01-01T05:00:00Z"}},
+            # Non-string created_at.
+            {"created_at": 12345, "pull_request": {"merged_at": "2026-01-01T05:00:00Z"}},
+            # Malformed merged_at.
+            {
+                "created_at": "2026-01-01T00:00:00Z",
+                "pull_request": {"merged_at": "not-a-timestamp"},
+            },
+            # Valid merged PR: 10 hours.
+            {
+                "created_at": "2026-01-01T00:00:00Z",
+                "pull_request": {"merged_at": "2026-01-01T10:00:00Z"},
+            },
+            # closed_at fallback: 4 hours.
+            {
+                "created_at": "2026-01-01T00:00:00Z",
+                "pull_request": {"merged_at": None},
+                "closed_at": "2026-01-01T04:00:00Z",
+            },
+        ]
+
+        self.assertEqual(compute_avg_merge_hours(merged_items), 7.0)
+        self.assertIsNone(compute_avg_merge_hours([]))
+        self.assertIsNone(compute_avg_merge_hours([{"created_at": 12345}]))
+
+    def test_compute_user_metrics_clamps_merge_rate_to_100(self):
+        metrics = github_stats._compute_user_metrics(
+            pr_count=2, merged_count=5, merged_items=[], all_commit_items=[],
+            total_commit_count=0, working_days=10,
+            since=datetime(2026, 1, 1), end=datetime(2026, 1, 31),
+            reviews_given=0, prs_commented=0,
+        )
+        self.assertEqual(metrics["merge_rate_pct"], 100.0)
+
+        no_prs = github_stats._compute_user_metrics(
+            pr_count=0, merged_count=0, merged_items=[], all_commit_items=[],
+            total_commit_count=0, working_days=10,
+            since=datetime(2026, 1, 1), end=datetime(2026, 1, 31),
+            reviews_given=0, prs_commented=0,
+        )
+        self.assertEqual(no_prs["merge_rate_pct"], 0.0)
+
+    def test_collect_api_data_queries_commits_one_day_earlier_for_myt_boundary(self):
+        with (
+            patch.object(github_stats, "get_pr_count", return_value=3) as pr_count,
+            patch.object(github_stats, "get_merged_prs", return_value=(1, [])) as merged,
+            patch.object(github_stats, "get_unmerged_prs", return_value=(0, [])),
+            patch.object(github_stats, "get_commits_with_items", return_value=(0, [])) as commits,
+            patch.object(github_stats, "get_reviews_given", return_value=0),
+            patch.object(github_stats, "get_prs_commented_on", return_value=0),
+            patch.object(github_stats, "get_old_merged_prs", return_value=(0, [])),
+            patch.object(github_stats, "get_old_open_prs", return_value=(0, [])),
+            patch.object(github_stats, "delay"),
+            patch("builtins.print"),
+        ):
+            github_stats._collect_api_data(
+                "alice", "2026-01-01", "2026-01-31", {}, "acme", 1, 1,
+            )
+
+        self.assertEqual(commits.call_args.args[1], "2025-12-31")
+        self.assertEqual(pr_count.call_args.args[1], "2026-01-01")
+        self.assertEqual(merged.call_args.args[1], "2026-01-01")
 
 
 if __name__ == "__main__":

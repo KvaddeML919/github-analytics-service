@@ -102,7 +102,7 @@ The tool will prompt you for:
 3. **Which team** — run for all teams or pick one
 4. **Lookback period** — how many days back (default: 90)
 
-It then fetches data from GitHub and prints results to the terminal. When finished, it also saves an Excel file (`github_stats_YYYYMMDD_HHMMSS.xlsx`) in your install folder.
+It then fetches data from GitHub and prints results to the terminal. When finished, it also saves an Excel file named `github_stats_<profile>_YYYYMMDD_HHMMSS.xlsx` (for example `github_stats_company-a_20260101_093000.xlsx`) in the current working directory — your install folder when launched from the desktop shortcut.
 
 For a GitHub Enterprise Server installation, enter the server's API base URL when the installer asks. For example, if the organization page is `https://github.example.com/tc`, enter `https://github.example.com/api/v3` and enter `tc` as the organization name. Do not enter the organization web page URL as the API base.
 

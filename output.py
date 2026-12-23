@@ -108,7 +108,9 @@ def write_stats_sheet(ws: Any, rows: List[Row], team_avg: Optional[Row] = None) 
             cell.alignment = Alignment(horizontal="center")
 
     ws.freeze_panes = "B2"
-    ws.auto_filter.ref = ws.dimensions
+    # AutoFilter covers only the header and user data rows, so the blank
+    # separator row and the TEAM AVERAGE row stay out of the filter range.
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(COLUMNS))}{len(rows) + 1}"
 
 
 def _fmt_val(val: Any, fmt: str = "", prefix: str = "", suffix: str = "", na: str = "N/A") -> str:
@@ -140,7 +142,7 @@ def print_console_tables(results: List[Row], team_avg: Optional[Row] = None) -> 
               f"{commits:>8} "
               f"{_fmt_val(r.get('commits_per_coding_day')):>12} "
               f"{cd_str:>12} "
-              f"{wknd:>13}")
+              f"{wknd:>15}")
 
     for r in results:
         _print_activity_row(r)

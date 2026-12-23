@@ -1,8 +1,7 @@
 """Pure computation functions for deriving stats from GitHub data."""
 
-import datetime as _dt
 from collections import defaultdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from config import MYT
@@ -31,13 +30,20 @@ def compute_avg_merge_hours(merged_items: List[Dict[str, Any]]) -> Optional[floa
     """Average hours from PR creation to merge, based on fetched items."""
     durations: List[float] = []
     for item in merged_items:
-        created = parse_iso(item["created_at"])
+        created_at = item.get("created_at")
+        if not created_at:
+            continue
         merged_at = (item.get("pull_request") or {}).get("merged_at")
         if not merged_at:
             merged_at = item.get("closed_at")
         if not merged_at:
             continue
-        hours = (parse_iso(merged_at) - created).total_seconds() / 3600
+        try:
+            created = parse_iso(created_at)
+            merged = parse_iso(merged_at)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        hours = (merged - created).total_seconds() / 3600
         if hours >= 0:
             durations.append(hours)
     return round(sum(durations) / len(durations), 1) if durations else None

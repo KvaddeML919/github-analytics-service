@@ -428,7 +428,15 @@ def _collect_api_data(
     _, unmerged_items = get_unmerged_prs(username, since_date, end_date, headers, org)
     delay()
 
-    commit_count, commit_items = get_commits_with_items(username, since_date, headers, org)
+    # GitHub evaluates author-date:>=YYYY-MM-DD in UTC, but the local window
+    # filter uses MYT (UTC+8). Query one day earlier so commits made between
+    # 00:00 and 07:59 MYT on since_date are not dropped before local filtering.
+    commit_since_date = (
+        datetime.strptime(since_date, "%Y-%m-%d") - timedelta(days=1)
+    ).strftime("%Y-%m-%d")
+    commit_count, commit_items = get_commits_with_items(
+        username, commit_since_date, headers, org,
+    )
     delay()
 
     reviews_given = get_reviews_given(username, since_date, end_date, headers, org)
@@ -464,19 +472,32 @@ def _process_commits(
 
     pr_branch_commits = fetch_pr_branch_commits(all_pr_items, headers, username)
 
-    # Use set for O(1) lookup instead of list comprehension with 'in' check
-    search_shas = {item.get("sha") for item in commit_items if item.get("sha")}
+    # Deduplicate search results by SHA, preserving first-seen order. Records
+    # without a SHA are kept as-is because they cannot be compared safely.
+    deduped_commit_items: List[CommitItem] = []
+    seen_shas: set = set()
+    for item in commit_items:
+        sha = item.get("sha")
+        if not sha:
+            deduped_commit_items.append(item)
+            continue
+        if sha in seen_shas:
+            continue
+        seen_shas.add(sha)
+        deduped_commit_items.append(item)
 
-    # Filter PR commits more efficiently
+    # Skip PR-branch commits already returned by search or seen in an earlier
+    # PR branch, so no duplicate SHA reaches _filter_commits_by_window.
     unique_pr_commits = []
     for commit in pr_branch_commits:
         sha = commit.get("sha")
-        if sha and sha not in search_shas:
+        if sha and sha not in seen_shas:
+            seen_shas.add(sha)
             unique_pr_commits.append(commit)
 
     # Combine all commits and filter by window
     all_commit_items = _filter_commits_by_window(
-        commit_items + unique_pr_commits, since, end,
+        deduped_commit_items + unique_pr_commits, since, end,
     )
 
     # Count non-merge commits efficiently
@@ -495,7 +516,7 @@ def _compute_user_metrics(
 ) -> UserRow:
     """Compute derived metrics from API data."""
     prs_per_wd = round(pr_count / working_days, 2) if working_days else 0
-    merge_rate = round(merged_count / pr_count * 100, 1) if pr_count else 0.0
+    merge_rate = min(round(merged_count / pr_count * 100, 1), 100.0) if pr_count else 0.0
     avg_merge_hrs = compute_avg_merge_hours(merged_items)
     avg_coding_days, total_coding_days = compute_coding_day_stats(
         all_commit_items, since.date(), end.date(),
@@ -656,6 +677,21 @@ def _print_user_summary(r: UserRow) -> None:
 # Excel export
 # ---------------------------------------------------------------------------
 
+_FORBIDDEN_SHEET_TITLE_CHARS = re.compile(r"[\\/?*\[\]:]")
+
+
+def _sanitize_sheet_title(name: str) -> str:
+    """Return an Excel-safe worksheet title.
+
+    Replaces characters Excel forbids in sheet names, strips surrounding
+    whitespace and single quotes, and truncates to Excel's 31-character limit.
+    """
+    cleaned = _FORBIDDEN_SHEET_TITLE_CHARS.sub("-", name or "")
+    cleaned = cleaned.strip().strip("'").strip()
+    cleaned = cleaned[:31]
+    return cleaned or "Sheet"
+
+
 def _export_excel(
     results: List[UserRow], run_teams: Teams, profile_name: str,
 ) -> str:
@@ -670,13 +706,15 @@ def _export_excel(
     if len(run_teams) > 1:
         sheet_sets.append(("All", results))
     for team_name, members in run_teams.items():
-        team_results = [results_by_user[u] for u in members if u in results_by_user]
+        team_results = [
+            results_by_user[u] for u in _dedupe_usernames(members) if u in results_by_user
+        ]
         team_results.sort(key=lambda r: r["total_commits"], reverse=True)
         sheet_sets.append((team_name, team_results))
 
     for idx, (sheet_name, sheet_results) in enumerate(sheet_sets):
         ws = wb.active if idx == 0 else wb.create_sheet()
-        ws.title = sheet_name[:31]
+        ws.title = _sanitize_sheet_title(sheet_name)
         team_avg = compute_team_averages(sheet_results) if len(sheet_results) > 1 else None
         write_stats_sheet(ws, sheet_results, team_avg=team_avg)
 
