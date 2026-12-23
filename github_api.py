@@ -6,9 +6,9 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
@@ -294,71 +294,88 @@ def _search_count(
     return count
 
 
-def _search_all_items(
-    endpoint: str, query: str, headers: Headers, accept: Optional[str] = None,
+def _fetch_search_page(
+    url: str, query: str, page: int, per_page: int, headers: Headers,
+    accept: Optional[str] = None,
 ) -> SearchResult:
-    """Paginate through all search results (GitHub caps at 1000)."""
-    url = f"{GITHUB_API}{endpoint}"
-    all_items: List[GitHubItem] = []
-    total_count = 0
-    page = 1
+    """Fetch a single page of a GitHub search, with the retry policy applied.
+
+    Returns ``(total_count, items)``. Rate limits, transient server errors,
+    timeouts, and connection errors are retried; exhausted retries raise.
+    """
+    req_headers = {**headers}
+    if accept:
+        req_headers["Accept"] = accept
+    params = {"q": query, "per_page": per_page, "page": page}
+
+    last_response: Optional[requests.Response] = None
+    for attempt in range(1, config.max_retries + 1):
+        last_response = None
+        try:
+            resp = _http_get(url, params=params, headers=req_headers, timeout=config.request_timeout_seconds)
+        except requests.exceptions.Timeout:
+            error(f"    Request timeout (attempt {attempt}/{config.max_retries}): {config.request_timeout_seconds}s timeout exceeded")
+            time.sleep(5 * attempt)
+            continue
+        except requests.exceptions.ConnectionError as exc:
+            _reset_session()
+            error(f"    Connection error (attempt {attempt}/{config.max_retries}): {exc}")
+            time.sleep(5 * attempt)
+            continue
+        except requests.exceptions.RequestException as exc:
+            error(f"    Request error (attempt {attempt}/{config.max_retries}): {exc}")
+            time.sleep(5 * attempt)
+            continue
+        last_response = resp
+
+        if _is_rate_limit_response(resp):
+            _handle_rate_limit(resp, attempt, config.max_retries)
+            continue
+
+        if resp.status_code in _TRANSIENT_STATUS_CODES:
+            error(f"    Server error (attempt {attempt}/{config.max_retries}): HTTP {resp.status_code}")
+            if attempt < config.max_retries:
+                time.sleep(5 * attempt)
+                continue
+
+        resp.raise_for_status()
+        data = resp.json()
+        return data.get("total_count", 0), data.get("items", [])
+
+    error("    Max retries exceeded")
+    if last_response is not None:
+        last_response.raise_for_status()
+    raise requests.exceptions.RetryError("Max retries exceeded for GitHub Search API request")
+
+
+def _paginate_search(
+    url: str,
+    query: str,
+    total_count: int,
+    first_page_items: List[GitHubItem],
+    headers: Headers,
+    accept: Optional[str] = None,
+) -> SearchResult:
+    """Keep fetching pages until the result cap or the last page is reached.
+
+    ``first_page_items`` are the already-fetched items for page 1, so no
+    duplicate request is made. Emits the standard truncation warning when the
+    query exceeds GitHub's search pagination limit.
+    """
     per_page = config.search_results_per_page
+    all_items: List[GitHubItem] = list(first_page_items)
+    items = first_page_items
+    page = 1
 
     while True:
-        req_headers = {**headers}
-        if accept:
-            req_headers["Accept"] = accept
-        params = {"q": query, "per_page": per_page, "page": page}
-
-        success = False
-        last_response: Optional[requests.Response] = None
-        for attempt in range(1, config.max_retries + 1):
-            last_response = None
-            try:
-                resp = _http_get(url, params=params, headers=req_headers, timeout=config.request_timeout_seconds)
-            except requests.exceptions.Timeout:
-                error(f"    Request timeout (attempt {attempt}/{config.max_retries}): {config.request_timeout_seconds}s timeout exceeded")
-                time.sleep(5 * attempt)
-                continue
-            except requests.exceptions.ConnectionError as exc:
-                _reset_session()
-                error(f"    Connection error (attempt {attempt}/{config.max_retries}): {exc}")
-                time.sleep(5 * attempt)
-                continue
-            except requests.exceptions.RequestException as exc:
-                error(f"    Request error (attempt {attempt}/{config.max_retries}): {exc}")
-                time.sleep(5 * attempt)
-                continue
-            last_response = resp
-            if _is_rate_limit_response(resp):
-                _handle_rate_limit(resp, attempt, config.max_retries)
-                continue
-            if resp.status_code in _TRANSIENT_STATUS_CODES:
-                error(f"    Server error (attempt {attempt}/{config.max_retries}): HTTP {resp.status_code}")
-                if attempt < config.max_retries:
-                    time.sleep(5 * attempt)
-                    continue
-            resp.raise_for_status()
-            success = True
-            break
-
-        if not success:
-            error("    Max retries exceeded")
-            if last_response is not None:
-                last_response.raise_for_status()
-            raise requests.exceptions.RetryError("Max retries exceeded for GitHub Search API request")
-
-        data = resp.json()
-        total_count = data.get("total_count", 0)
-        items = data.get("items", [])
-        all_items.extend(items)
-
         result_limit = min(total_count, config.github_search_results_limit)
         if len(all_items) >= result_limit or len(items) < per_page:
             break
 
         page += 1
         delay()
+        total_count, items = _fetch_search_page(url, query, page, per_page, headers, accept)
+        all_items.extend(items)
 
     if total_count > config.github_search_results_limit:
         warning(
@@ -368,6 +385,96 @@ def _search_all_items(
         )
 
     return total_count, all_items
+
+
+def _search_all_items(
+    endpoint: str, query: str, headers: Headers, accept: Optional[str] = None,
+) -> SearchResult:
+    """Paginate through all search results (GitHub caps at 1000)."""
+    url = f"{GITHUB_API}{endpoint}"
+    per_page = config.search_results_per_page
+    total_count, items = _fetch_search_page(url, query, 1, per_page, headers, accept)
+    return _paginate_search(url, query, total_count, items, headers, accept)
+
+
+def _dedupe_search_items(items: List[GitHubItem]) -> List[GitHubItem]:
+    """Remove duplicate search items by stable key, preserving order.
+
+    Records with no usable key are kept as-is because they cannot be compared
+    safely.
+    """
+    deduped: List[GitHubItem] = []
+    seen: set = set()
+    for item in items:
+        key = (
+            item.get("sha")
+            or item.get("html_url")
+            or item.get("url")
+            or item.get("id")
+        )
+        if not key:
+            deduped.append(item)
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    return deduped
+
+
+def _search_all_items_sliced(
+    endpoint: str,
+    query_builder: Callable[[str, str], str],
+    since: str,
+    until: str,
+    headers: Headers,
+    accept: Optional[str] = None,
+) -> SearchResult:
+    """Search a date range, bisecting it when GitHub's 1,000-result cap is hit.
+
+    ``query_builder`` receives ``(slice_since, slice_until)`` ISO date strings
+    and returns the query for that slice. Queries that fit inside the cap cost
+    exactly the same number of API calls as ``_search_all_items``.
+    """
+    try:
+        start_d = date.fromisoformat(since)
+        end_d = date.fromisoformat(until)
+    except (TypeError, ValueError):
+        return _search_all_items(endpoint, query_builder(since, until), headers, accept=accept)
+
+    if start_d > end_d:
+        return _search_all_items(endpoint, query_builder(since, until), headers, accept=accept)
+
+    url = f"{GITHUB_API}{endpoint}"
+    query = query_builder(since, until)
+    per_page = config.search_results_per_page
+
+    total_count, first_page_items = _fetch_search_page(url, query, 1, per_page, headers, accept)
+
+    if total_count <= config.github_search_results_limit or start_d >= end_d:
+        # Fits inside the cap (or cannot be split any further): behave exactly
+        # like _search_all_items, including its truncation warning.
+        return _paginate_search(url, query, total_count, first_page_items, headers, accept)
+
+    info(
+        f"    Search returned {total_count} results for {since}..{until}; "
+        f"splitting date range to avoid GitHub's {config.github_search_results_limit}-result cap ..."
+    )
+
+    mid_d = start_d + timedelta(days=(end_d - start_d).days // 2)
+    mid = mid_d.isoformat()
+    next_day = (mid_d + timedelta(days=1)).isoformat()
+
+    delay()
+    _, left_items = _search_all_items_sliced(
+        endpoint, query_builder, since, mid, headers, accept=accept,
+    )
+    delay()
+    _, right_items = _search_all_items_sliced(
+        endpoint, query_builder, next_day, until, headers, accept=accept,
+    )
+
+    return total_count, _dedupe_search_items(left_items + right_items)
 
 
 def delay() -> None:
@@ -390,18 +497,22 @@ def get_pr_count(username: str, since: str, until: str, headers: Headers, org: s
 
 def get_merged_prs(username: str, since: str, until: str, headers: Headers, org: str) -> SearchResult:
     """Return (merged_count, all merged PR items) with pagination."""
-    return _search_all_items(
+    return _search_all_items_sliced(
         "/search/issues",
-        f"type:pr author:{username} org:{org} is:merged created:{since}..{until}",
+        lambda s, u: f"type:pr author:{username} org:{org} is:merged created:{s}..{u}",
+        since,
+        until,
         headers,
     )
 
 
 def get_unmerged_prs(username: str, since: str, until: str, headers: Headers, org: str) -> SearchResult:
     """Return (count, items) for all unmerged PRs (open, draft, and closed-without-merging)."""
-    return _search_all_items(
+    return _search_all_items_sliced(
         "/search/issues",
-        f"type:pr author:{username} org:{org} is:unmerged created:{since}..{until}",
+        lambda s, u: f"type:pr author:{username} org:{org} is:unmerged created:{s}..{u}",
+        since,
+        until,
         headers,
     )
 
@@ -424,13 +535,29 @@ def get_old_open_prs(username: str, since: str, headers: Headers, org: str) -> S
     )
 
 
-def get_commits_with_items(username: str, since: str, headers: Headers, org: str) -> SearchResult:
-    """Return (commit_count, all commit items) with pagination."""
-    return _search_all_items(
+def get_commits_with_items(
+    username: str, since: str, headers: Headers, org: str, until: Optional[str] = None,
+) -> SearchResult:
+    """Return (commit_count, all commit items) with pagination.
+
+    When ``until`` is given the search is date-bounded and bisected if needed;
+    otherwise the original open-ended ``author-date:>=since`` query is used.
+    """
+    accept = "application/vnd.github.cloak-preview+json"
+    if until is None:
+        return _search_all_items(
+            "/search/commits",
+            f"author:{username} org:{org} author-date:>={since}",
+            headers,
+            accept=accept,
+        )
+    return _search_all_items_sliced(
         "/search/commits",
-        f"author:{username} org:{org} author-date:>={since}",
+        lambda s, u: f"author:{username} org:{org} author-date:{s}..{u}",
+        since,
+        until,
         headers,
-        accept="application/vnd.github.cloak-preview+json",
+        accept=accept,
     )
 
 

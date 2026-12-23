@@ -1,5 +1,6 @@
 """Pure computation functions for deriving stats from GitHub data."""
 
+import statistics
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -26,8 +27,12 @@ def _commit_author_date(item: Dict[str, Any]) -> Optional[date]:
         return None
 
 
-def compute_avg_merge_hours(merged_items: List[Dict[str, Any]]) -> Optional[float]:
-    """Average hours from PR creation to merge, based on fetched items."""
+def _merge_durations_hours(merged_items: List[Dict[str, Any]]) -> List[float]:
+    """Collect non-negative merge durations (in hours) from fetched PR items.
+
+    Falls back to ``closed_at`` when ``merged_at`` is missing, and skips any
+    item whose timestamps are absent or malformed.
+    """
     durations: List[float] = []
     for item in merged_items:
         created_at = item.get("created_at")
@@ -46,7 +51,23 @@ def compute_avg_merge_hours(merged_items: List[Dict[str, Any]]) -> Optional[floa
         hours = (merged - created).total_seconds() / 3600
         if hours >= 0:
             durations.append(hours)
+    return durations
+
+
+def compute_avg_merge_hours(merged_items: List[Dict[str, Any]]) -> Optional[float]:
+    """Average hours from PR creation to merge, based on fetched items."""
+    durations = _merge_durations_hours(merged_items)
     return round(sum(durations) / len(durations), 1) if durations else None
+
+
+def compute_median_merge_hours(merged_items: List[Dict[str, Any]]) -> Optional[float]:
+    """Median hours from PR creation to merge, based on fetched items.
+
+    Unlike the mean, the median is not dragged upward by a handful of PRs
+    that sat open for weeks.
+    """
+    durations = _merge_durations_hours(merged_items)
+    return round(statistics.median(durations), 1) if durations else None
 
 
 def compute_coding_day_stats(
@@ -91,6 +112,37 @@ def compute_coding_day_stats(
 
     avg = (total_coding_days / total_days) * min(7, total_days)
     return round(avg, 1), total_coding_days
+
+
+def compute_active_weeks(
+    commit_items: List[Dict[str, Any]], start_date: date, end_date: date,
+) -> Tuple[int, int]:
+    """Return (active_weeks, total_weeks) for the window.
+
+    Weeks are ISO calendar weeks keyed by ``(year, week)``, the same grouping
+    ``compute_coding_day_stats`` uses. A week is active when it contains at
+    least one non-merge commit whose author date (in MYT) falls in the window.
+    ``total_weeks`` counts every ISO week the window touches, so a 30-day
+    window is typically five weeks.
+    """
+    if start_date > end_date:
+        return 0, 0
+
+    total_weeks: Set[Tuple[int, int]] = set()
+    current = start_date
+    while current <= end_date:
+        total_weeks.add(current.isocalendar()[:2])
+        current += timedelta(days=1)
+
+    active_weeks: Set[Tuple[int, int]] = set()
+    for item in commit_items:
+        if len(item.get("parents", [])) > 1:
+            continue
+        dt = _commit_author_date(item)
+        if dt and start_date <= dt <= end_date:
+            active_weeks.add(dt.isocalendar()[:2])
+
+    return len(active_weeks), len(total_weeks)
 
 
 def compute_weekend_commits(

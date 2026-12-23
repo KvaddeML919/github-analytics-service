@@ -37,6 +37,8 @@ from metrics import (
     MYT,
     parse_iso,
     compute_avg_merge_hours,
+    compute_median_merge_hours,
+    compute_active_weeks,
     compute_coding_day_stats,
     compute_weekend_commits,
     count_active_repos,
@@ -44,6 +46,7 @@ from metrics import (
 )
 from output import (
     compute_team_averages,
+    compute_team_totals,
     write_stats_sheet,
     print_console_tables,
 )
@@ -435,7 +438,7 @@ def _collect_api_data(
         datetime.strptime(since_date, "%Y-%m-%d") - timedelta(days=1)
     ).strftime("%Y-%m-%d")
     commit_count, commit_items = get_commits_with_items(
-        username, commit_since_date, headers, org,
+        username, commit_since_date, headers, org, until=end_date,
     )
     delay()
 
@@ -518,7 +521,11 @@ def _compute_user_metrics(
     prs_per_wd = round(pr_count / working_days, 2) if working_days else 0
     merge_rate = min(round(merged_count / pr_count * 100, 1), 100.0) if pr_count else 0.0
     avg_merge_hrs = compute_avg_merge_hours(merged_items)
+    median_merge_hrs = compute_median_merge_hours(merged_items)
     avg_coding_days, total_coding_days = compute_coding_day_stats(
+        all_commit_items, since.date(), end.date(),
+    )
+    active_wks, total_wks = compute_active_weeks(
         all_commit_items, since.date(), end.date(),
     )
     commits_per_cd = (
@@ -536,9 +543,11 @@ def _compute_user_metrics(
         "merged_prs": merged_count,
         "merge_rate_pct": merge_rate,
         "avg_merge_time_hrs": avg_merge_hrs,
+        "median_merge_time_hrs": median_merge_hrs,
         "total_commits": total_commit_count,
         "commits_per_coding_day": commits_per_cd,
         "avg_coding_days_per_week": avg_coding_days,
+        "active_weeks": f"{active_wks}/{total_wks}",
         "weekend_commits": wknd_commits,
         "active_repos": active_repos,
         "reviews_given": reviews_given,
@@ -666,8 +675,10 @@ def _print_user_summary(r: UserRow) -> None:
           f"({r['prs_per_working_day']}/working day, {r['merge_rate_pct']}% merged) "
           f"| Commits: {r['total_commits']} ({r['commits_per_coding_day']}/day) "
           f"| Coding days/week: {_v(r['avg_coding_days_per_week'])} "
+          f"({r.get('active_weeks', 'N/A')} wks) "
           f"| Weekend commits: {r['weekend_commits']}")
-    info(f"  Quality:   Merge time: {_v(r['avg_merge_time_hrs'], 'h')} "
+    info(f"  Quality:   Merge time: {_v(r['avg_merge_time_hrs'], 'h')} avg / "
+          f"{_v(r['median_merge_time_hrs'], 'h')} median "
           f"| Active repos: {r['active_repos']}")
     info(f"  Collab:    Reviews: {r['reviews_given']} "
           f"| PRs commented: {r['prs_commented_on']}")
@@ -716,7 +727,8 @@ def _export_excel(
         ws = wb.active if idx == 0 else wb.create_sheet()
         ws.title = _sanitize_sheet_title(sheet_name)
         team_avg = compute_team_averages(sheet_results) if len(sheet_results) > 1 else None
-        write_stats_sheet(ws, sheet_results, team_avg=team_avg)
+        team_total = compute_team_totals(sheet_results) if len(sheet_results) > 1 else None
+        write_stats_sheet(ws, sheet_results, team_avg=team_avg, team_total=team_total)
 
     wb.save(output_file)
 
@@ -782,7 +794,8 @@ def main() -> None:
     _export_excel(results, run_teams, profile_name)
 
     overall_avg = compute_team_averages(results) if len(results) > 1 else None
-    print_console_tables(results, team_avg=overall_avg)
+    overall_total = compute_team_totals(results) if len(results) > 1 else None
+    print_console_tables(results, team_avg=overall_avg, team_total=overall_total)
 
 
 if __name__ == "__main__":

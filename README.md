@@ -166,9 +166,11 @@ The report window is an inclusive range of calendar dates ending yesterday, calc
 | **Merged PRs** | In-window PRs that are merged when the report runs. This is current status, not PRs whose merge date falls in the window. |
 | **Merge Rate %** | Merged PRs divided by Total PRs. The share of this window's PRs that are merged as of right now. |
 | **Avg Merge Time (hrs)** | Mean of `merged_at - created_at` for merged PRs created in the window. It is elapsed calendar time; no eligible PRs yields `N/A`. |
+| **Median Merge Time (hrs)** | Median of the same merge durations. Half of merged PRs are faster than this value, so one PR left open for weeks does not distort it the way it distorts the average. No eligible PRs yields `N/A`. |
 | **Total Commits** | Unique fetched commit SHAs with zero or one parent and an author date in the window. Search results and PR branches are combined to capture commits from squash-merged and open PRs. |
 | **Commits / Day** | Total Commits divided by the number of days with at least one commit. This is commits per *active* day, not per calendar day. |
 | **Coding Days / Week** | Active commit dates normalized to a 7-day week; weekends count, zero-commit weeks are omitted, and partial window weeks are normalized. No commits yields `N/A`. |
+| **Active Weeks** | Weeks with at least one non-merge commit out of the ISO calendar weeks the window touches, shown as `active/total` (for example `3/13`). An empty week still counts toward the total, so `13/13` means every week of the window had a commit. |
 | **Weekend Commits** | Unique non-merge commits whose author date in MYT falls on Saturday or Sunday within the window. |
 | **Active Repos** | Distinct repositories represented in the collected commit data. Merge commits and records without an author date can make a repository active even though they are excluded from commit counts or day-based metrics. |
 | **Reviews Given** | Number of PRs created in the window on which GitHub identifies the member as a reviewer. It counts PRs, not review submissions, and the review itself may be outside the window. |
@@ -176,9 +178,11 @@ The report window is an inclusive range of calendar dates ending yesterday, calc
 
 The team-average row is the arithmetic mean of each member's displayed metric; it is not recalculated from team totals. `N/A` values are omitted from that average.
 
+The `TEAM TOTAL` row sits above the team-average row and is fully additive: **Total PRs**, **Merged PRs**, **Total Commits**, **Weekend Commits**, **Reviews Given**, and **PRs Commented On** are sums across members. Its **Merge Rate %** is *volume-weighted* — total merged PRs divided by total PRs — not the average of member rates, so one member with many PRs is not outvoted by a member with a few. Non-additive columns are left blank on that row.
+
 Records with no author date can affect Total Commits and Active Repos, but cannot be assigned to a coding day or weekend. `N/A` means a metric cannot be calculated, such as average merge time with no merged PRs or coding days per week with no commits.
 
-GitHub Search returns at most 1,000 items per query, and GitHub also caps any single PR's commit list at 250. The tool warns when either limit is hit; metrics based on fetched items may then be incomplete. If a PR-branch request fails, a warning is printed and that PR's commit data may be partial.
+GitHub Search returns at most 1,000 items per query, and GitHub also caps any single PR's commit list at 250. Date-bounded searches (merged/unmerged PRs and in-window commits) now bisect the date range automatically: when a query returns more than 1,000 results, the window is split in half and each half is queried separately, recursively, until every slice fits under the cap. The 1,000-result warning therefore only appears for a single day that alone exceeds the cap; metrics based on fetched items may then be incomplete. If a PR-branch request fails, a warning is printed and that PR's commit data may be partial.
 
 ---
 

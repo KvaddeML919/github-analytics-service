@@ -14,8 +14,10 @@ from openpyxl.utils import get_column_letter
 import github_api
 import github_stats
 from metrics import compute_avg_merge_hours
+from metrics import compute_active_weeks, compute_median_merge_hours
 from metrics import compute_coding_day_stats, compute_weekend_commits
 from output import COLUMNS
+from output import compute_team_averages, compute_team_totals
 from output import print_console_tables
 
 
@@ -650,6 +652,422 @@ class BugfixRegressionTests(unittest.TestCase):
         self.assertEqual(commits.call_args.args[1], "2025-12-31")
         self.assertEqual(pr_count.call_args.args[1], "2026-01-01")
         self.assertEqual(merged.call_args.args[1], "2026-01-01")
+
+
+class ListBImprovementTests(unittest.TestCase):
+    """Coverage for the List B improvements (median merge time, active weeks,
+    TEAM TOTAL row, Excel number formats, and lazy date-range bisection)."""
+
+    @staticmethod
+    def _commit(sha, author_date="2026-01-15T10:00:00+08:00", parents=None):
+        return {
+            "sha": sha,
+            "commit": {"author": {"date": author_date}},
+            "parents": parents if parents is not None else [{"sha": "parent-1"}],
+        }
+
+    @staticmethod
+    def _user_row(username, **overrides):
+        row = {key: 0 for _, key, _ in COLUMNS}
+        row.update({
+            "username": username,
+            "avg_merge_time_hrs": None,
+            "median_merge_time_hrs": None,
+            "avg_coding_days_per_week": None,
+            "active_weeks": "",
+        })
+        row.update(overrides)
+        return row
+
+    def test_compute_median_merge_hours_resists_outliers(self):
+        merged_items = [
+            {
+                "created_at": "2026-01-01T00:00:00Z",
+                "pull_request": {"merged_at": "2026-01-01T02:00:00Z"},
+            },
+            {
+                "created_at": "2026-01-01T00:00:00Z",
+                "pull_request": {"merged_at": "2026-01-01T04:00:00Z"},
+            },
+            {
+                "created_at": "2026-01-01T00:00:00Z",
+                "pull_request": {"merged_at": "2026-01-01T06:00:00Z"},
+            },
+            {
+                "created_at": "2026-01-01T00:00:00Z",
+                "pull_request": {"merged_at": "2026-02-11T16:00:00Z"},
+            },
+        ]
+
+        # One PR left open for 1,000 hours drags the mean far away while the
+        # median stays representative of the typical PR.
+        self.assertEqual(compute_avg_merge_hours(merged_items), 253.0)
+        self.assertEqual(compute_median_merge_hours(merged_items), 5.0)
+
+        # Empty and malformed input degrade to None instead of raising.
+        self.assertIsNone(compute_median_merge_hours([]))
+        self.assertIsNone(compute_median_merge_hours([{"created_at": 12345}]))
+        self.assertIsNone(compute_median_merge_hours([
+            {"pull_request": {"merged_at": "2026-01-01T05:00:00Z"}},
+            {
+                "created_at": "2026-01-01T00:00:00Z",
+                "pull_request": {"merged_at": "not-a-timestamp"},
+            },
+        ]))
+
+        # The closed_at fallback is honoured by the median too.
+        fallback = [{
+            "created_at": "2026-01-01T00:00:00Z",
+            "pull_request": {"merged_at": None},
+            "closed_at": "2026-01-01T04:00:00Z",
+        }]
+        self.assertEqual(compute_median_merge_hours(fallback), 4.0)
+
+    def test_compute_active_weeks_counts_active_and_total_iso_weeks(self):
+        # 2026-01-05..2026-02-01 spans ISO weeks 2, 3, 4, and 5.
+        commit_items = [
+            self._commit("sha-week-2", "2026-01-06T10:00:00+08:00"),
+            self._commit("sha-week-4", "2026-01-20T10:00:00+08:00"),
+            # A merge commit in an otherwise idle week is not activity.
+            self._commit(
+                "sha-merge", "2026-01-13T10:00:00+08:00",
+                parents=[{"sha": "parent-1"}, {"sha": "parent-2"}],
+            ),
+            # Outside the window.
+            self._commit("sha-outside", "2025-12-30T10:00:00+08:00"),
+        ]
+
+        self.assertEqual(
+            compute_active_weeks(commit_items, date(2026, 1, 5), date(2026, 2, 1)),
+            (2, 4),
+        )
+        self.assertEqual(
+            compute_active_weeks([], date(2026, 1, 5), date(2026, 2, 1)),
+            (0, 4),
+        )
+        # Inverted windows cannot be split into weeks.
+        self.assertEqual(
+            compute_active_weeks(commit_items, date(2026, 2, 1), date(2026, 1, 5)),
+            (0, 0),
+        )
+
+    def test_compute_team_totals_sums_counts_and_weights_merge_rate(self):
+        member_a = self._user_row(
+            "alice",
+            total_prs=1,
+            merged_prs=1,
+            merge_rate_pct=100.0,
+            avg_merge_time_hrs=5.0,
+            total_commits=10,
+            weekend_commits=1,
+            active_repos=3,
+            reviews_given=4,
+            prs_commented_on=2,
+            active_weeks="3/4",
+        )
+        member_b = self._user_row(
+            "bob",
+            total_prs=99,
+            merged_prs=50,
+            # Unrounded per-member rate, so the naive average lands on 75.3.
+            merge_rate_pct=50 / 99 * 100,
+            avg_merge_time_hrs=15.0,
+            total_commits=20,
+            weekend_commits=2,
+            active_repos=5,
+            reviews_given=2,
+            prs_commented_on=2,
+            active_weeks="2/4",
+        )
+
+        totals = compute_team_totals([member_a, member_b])
+        self.assertEqual(totals["username"], "TEAM TOTAL")
+        self.assertEqual(totals["total_prs"], 100)
+        self.assertEqual(totals["merged_prs"], 51)
+        # 51 merged out of 100 PRs, not the average of 100% and 50.5%.
+        self.assertEqual(totals["merge_rate_pct"], 51.0)
+        self.assertEqual(totals["total_commits"], 30)
+        self.assertEqual(totals["weekend_commits"], 3)
+        self.assertEqual(totals["reviews_given"], 6)
+        self.assertEqual(totals["prs_commented_on"], 4)
+        # Non-total columns stay blank so the row is not misread as a member.
+        self.assertEqual(totals["active_repos"], "")
+        self.assertEqual(totals["avg_merge_time_hrs"], "")
+        self.assertEqual(totals["active_weeks"], "")
+
+        average = compute_team_averages([member_a, member_b])
+        self.assertEqual(average["username"], "TEAM AVERAGE")
+        self.assertEqual(average["merge_rate_pct"], 75.3)
+        self.assertNotEqual(average["merge_rate_pct"], totals["merge_rate_pct"])
+
+        self.assertEqual(compute_team_totals([]), {})
+
+    def test_export_excel_writes_team_total_number_formats_and_new_columns(self):
+        results = [
+            self._user_row(
+                "alice",
+                total_prs=1200,
+                prs_per_working_day=1.5,
+                merged_prs=1150,
+                merge_rate_pct=95.8,
+                avg_merge_time_hrs=12.5,
+                median_merge_time_hrs=8.0,
+                total_commits=3400,
+                commits_per_coding_day=2.5,
+                avg_coding_days_per_week=4.5,
+                active_weeks="12/14",
+                weekend_commits=12,
+                active_repos=7,
+                reviews_given=21,
+                prs_commented_on=9,
+            ),
+            self._user_row(
+                "bob",
+                total_prs=40,
+                prs_per_working_day=0.5,
+                merged_prs=30,
+                merge_rate_pct=75.0,
+                avg_merge_time_hrs=30.0,
+                median_merge_time_hrs=18.0,
+                total_commits=120,
+                commits_per_coding_day=1.0,
+                avg_coding_days_per_week=2.0,
+                active_weeks="6/14",
+                weekend_commits=1,
+                active_repos=3,
+                reviews_given=4,
+                prs_commented_on=1,
+            ),
+        ]
+        run_teams = OrderedDict([("Payments", ["alice", "bob"])])
+
+        original_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.chdir(tmpdir)
+            try:
+                with patch.object(github_stats, "info"):
+                    output_file = github_stats._export_excel(results, run_teams, "company-b")
+                workbook = load_workbook(os.path.join(tmpdir, output_file))
+            finally:
+                os.chdir(original_cwd)
+
+        sheet = workbook["Payments"]
+        headers = [
+            sheet.cell(row=1, column=col_idx).value
+            for col_idx in range(1, len(COLUMNS) + 1)
+        ]
+        self.assertIn("Median Merge Time (hrs)", headers)
+        self.assertIn("Active Weeks", headers)
+        self.assertEqual(
+            headers.index("Median Merge Time (hrs)"),
+            headers.index("Avg Merge Time (hrs)") + 1,
+        )
+        self.assertEqual(
+            headers.index("Active Weeks"),
+            headers.index("Coding Days / Week") + 1,
+        )
+
+        key_col = {key: col_idx for col_idx, (_, key, _) in enumerate(COLUMNS, 1)}
+
+        def value(row_idx, key):
+            return sheet.cell(row=row_idx, column=key_col[key]).value
+
+        def number_format(row_idx, key):
+            return sheet.cell(row=row_idx, column=key_col[key]).number_format
+
+        # Excel number formats are applied to numeric user cells.
+        self.assertEqual(number_format(2, "total_prs"), "#,##0")
+        self.assertEqual(number_format(2, "prs_per_working_day"), "0.00")
+        self.assertEqual(number_format(2, "avg_merge_time_hrs"), "#,##0.0")
+        self.assertEqual(number_format(2, "median_merge_time_hrs"), "#,##0.0")
+        self.assertEqual(number_format(2, "avg_coding_days_per_week"), "0.0")
+        self.assertEqual(value(2, "median_merge_time_hrs"), 8.0)
+        # Active weeks is a text ratio, written verbatim.
+        self.assertEqual(value(2, "active_weeks"), "12/14")
+
+        rows_by_name = {}
+        for row_idx in range(2, sheet.max_row + 1):
+            name = sheet.cell(row=row_idx, column=1).value
+            if name:
+                rows_by_name.setdefault(name, row_idx)
+
+        self.assertIn("TEAM TOTAL", rows_by_name)
+        self.assertIn("TEAM AVERAGE", rows_by_name)
+        total_row = rows_by_name["TEAM TOTAL"]
+        avg_row = rows_by_name["TEAM AVERAGE"]
+        self.assertEqual(total_row, len(results) + 3)
+        self.assertEqual(avg_row, len(results) + 4)
+
+        self.assertEqual(value(total_row, "total_prs"), 1240)
+        self.assertEqual(value(total_row, "merged_prs"), 1180)
+        self.assertEqual(value(total_row, "total_commits"), 3520)
+        self.assertEqual(value(total_row, "reviews_given"), 25)
+        # Volume-weighted: 1180 / 1240 = 95.2%, not the mean of 95.8% and 75%.
+        self.assertEqual(value(total_row, "merge_rate_pct"), 95.2)
+        self.assertEqual(number_format(total_row, "total_prs"), "#,##0")
+        self.assertEqual(number_format(total_row, "merge_rate_pct"), "0.0")
+        # Non-total columns stay blank (openpyxl round-trips "" as None).
+        self.assertIn(value(total_row, "avg_merge_time_hrs"), ("", None))
+        self.assertIn(value(total_row, "active_repos"), ("", None))
+
+        self.assertEqual(number_format(avg_row, "median_merge_time_hrs"), "#,##0.0")
+        self.assertEqual(number_format(avg_row, "avg_coding_days_per_week"), "0.0")
+
+        expected_ref = f"A1:{get_column_letter(len(COLUMNS))}{len(results) + 1}"
+        self.assertEqual(sheet.auto_filter.ref, expected_ref)
+        self.assertNotIn("TEAM TOTAL", sheet.auto_filter.ref)
+        self.assertNotIn("TEAM AVERAGE", sheet.auto_filter.ref)
+
+    def test_search_all_items_sliced_bisects_when_over_limit_and_dedupes(self):
+        # The full range exceeds the cap, both halves fit inside it, and item
+        # "c" is (unrealistically) returned by both halves to exercise dedupe.
+        items_by_range = {
+            "2026-01-01..2026-01-04": ["a", "b", "c", "d", "e", "f"],
+            "2026-01-01..2026-01-02": ["a", "b", "c"],
+            "2026-01-03..2026-01-04": ["c", "d", "e", "f"],
+        }
+        calls = []
+
+        def fake_get(_url, params, **_kwargs):
+            rng = params["q"].split("created:", 1)[1]
+            calls.append((rng, params["page"]))
+            shas = items_by_range[rng]
+            per_page = params["per_page"]
+            start = (params["page"] - 1) * per_page
+            items = [{"sha": sha} for sha in shas[start:start + per_page]]
+            return FakeResponse(payload={"total_count": len(shas), "items": items})
+
+        def query_builder(since, until):
+            return f"type:pr author:alice org:acme created:{since}..{until}"
+
+        with (
+            patch.object(github_api.config, "search_results_per_page", 2),
+            patch.object(github_api.config, "github_search_results_limit", 4),
+            patch.object(github_api.requests, "get", side_effect=fake_get),
+            patch.object(github_api, "delay") as delay,
+            patch.object(github_api, "warning") as warning,
+            patch.object(github_api, "info") as info,
+        ):
+            total, items = github_api._search_all_items_sliced(
+                "/search/issues", query_builder, "2026-01-01", "2026-01-04", {},
+            )
+
+        self.assertEqual(total, 6)
+        self.assertEqual(
+            [item["sha"] for item in items], ["a", "b", "c", "d", "e", "f"],
+        )
+        self.assertIn(("2026-01-01..2026-01-02", 1), calls)
+        self.assertIn(("2026-01-03..2026-01-04", 1), calls)
+        # The oversized full range is never paged past page 1.
+        self.assertNotIn(("2026-01-01..2026-01-04", 2), calls)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(delay.call_count, 4)
+        # Bisecting replaces the truncation warning entirely.
+        warning.assert_not_called()
+        self.assertTrue(
+            any("splitting date range" in call.args[0] for call in info.call_args_list)
+        )
+
+    def test_search_all_items_sliced_no_extra_calls_when_within_limit(self):
+        all_shas = ["a", "b", "c", "d"]
+        calls = []
+
+        def fake_get(_url, params, **_kwargs):
+            calls.append((params["q"], params["page"]))
+            per_page = params["per_page"]
+            start = (params["page"] - 1) * per_page
+            items = [{"sha": sha} for sha in all_shas[start:start + per_page]]
+            return FakeResponse(payload={"total_count": len(all_shas), "items": items})
+
+        def query_builder(since, until):
+            return f"type:pr author:alice org:acme created:{since}..{until}"
+
+        with (
+            patch.object(github_api.config, "search_results_per_page", 2),
+            patch.object(github_api.config, "github_search_results_limit", 4),
+            patch.object(github_api.requests, "get", side_effect=fake_get),
+            patch.object(github_api, "delay"),
+            patch.object(github_api, "warning") as warning,
+            patch.object(github_api, "info") as info,
+        ):
+            total, items = github_api._search_all_items_sliced(
+                "/search/issues", query_builder, "2026-01-01", "2026-01-04", {},
+            )
+
+        self.assertEqual(total, 4)
+        self.assertEqual([item["sha"] for item in items], all_shas)
+        # Exactly the same two paginated calls _search_all_items would make.
+        self.assertEqual(
+            calls,
+            [
+                ("type:pr author:alice org:acme created:2026-01-01..2026-01-04", 1),
+                ("type:pr author:alice org:acme created:2026-01-01..2026-01-04", 2),
+            ],
+        )
+        warning.assert_not_called()
+        self.assertFalse(
+            any("splitting date range" in call.args[0] for call in info.call_args_list)
+        )
+
+    def test_search_all_items_sliced_terminates_on_single_day_over_limit(self):
+        pages = []
+
+        def fake_get(_url, params, **_kwargs):
+            pages.append(params["page"])
+            per_page = params["per_page"]
+            start = (params["page"] - 1) * per_page
+            items = [{"sha": f"sha-{index}"} for index in range(start, start + per_page)]
+            return FakeResponse(payload={"total_count": 6, "items": items})
+
+        def query_builder(since, until):
+            return f"type:pr author:alice org:acme created:{since}..{until}"
+
+        with (
+            patch.object(github_api.config, "search_results_per_page", 2),
+            patch.object(github_api.config, "github_search_results_limit", 4),
+            patch.object(github_api.requests, "get", side_effect=fake_get),
+            patch.object(github_api, "delay"),
+            patch.object(github_api, "warning") as warning,
+            patch.object(github_api, "info") as info,
+        ):
+            total, items = github_api._search_all_items_sliced(
+                "/search/issues", query_builder, "2026-01-01", "2026-01-01", {},
+            )
+
+        # A one-day range cannot be split further, so it truncates and warns.
+        self.assertEqual(total, 6)
+        self.assertEqual(len(items), 4)
+        self.assertEqual(pages, [1, 2])
+        warning.assert_called_once()
+        self.assertFalse(
+            any("splitting date range" in call.args[0] for call in info.call_args_list)
+        )
+
+    def test_get_commits_with_items_supports_optional_until(self):
+        calls = []
+
+        def fake_get(_url, params, **_kwargs):
+            calls.append(params["q"])
+            return FakeResponse(payload={"total_count": 1, "items": [{"sha": "sha-1"}]})
+
+        with (
+            patch.object(github_api.config, "search_results_per_page", 100),
+            patch.object(github_api.requests, "get", side_effect=fake_get),
+            patch.object(github_api, "delay"),
+            patch.object(github_api, "warning"),
+        ):
+            # Four-argument call keeps the open-ended query.
+            total, items = github_api.get_commits_with_items(
+                "alice", "2026-01-01", {}, "acme",
+            )
+            github_api.get_commits_with_items(
+                "alice", "2026-01-01", {}, "acme", until="2026-01-31",
+            )
+
+        self.assertEqual(total, 1)
+        self.assertEqual([item["sha"] for item in items], ["sha-1"])
+        self.assertEqual(calls[0], "author:alice org:acme author-date:>=2026-01-01")
+        self.assertEqual(calls[1], "author:alice org:acme author-date:2026-01-01..2026-01-31")
 
 
 if __name__ == "__main__":
