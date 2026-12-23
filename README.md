@@ -137,7 +137,7 @@ The report window is an inclusive range of calendar dates ending yesterday, calc
 | **Median 1st Review (hrs)** | Median (P50) hours from PR creation to the first human peer review, per merged PR. Bot reviews, self-reviews, and pending reviews are ignored. `N/A` if unavailable. |
 | **Total Commits** | Unique non-merge commit SHAs (0 or 1 parent) authored in the window, combining commit search and PR branches (to include squash-merged and open PRs). |
 | **Commits / Day** | Total Commits divided by days with at least one commit (commits per *active* day, not calendar day). |
-| **Coding Days / Week** | Active commit dates normalized to a 7-day week (Appfire Flow formula: weekends count, zero-commit weeks are omitted, partial weeks are normalized). `N/A` if none. |
+| **Coding Days / Week** | Active commit dates normalized to a 7-day week (weekends count, zero-commit weeks are omitted, and partial weeks are normalized). `N/A` if none. |
 | **Active Weeks** | ISO calendar weeks with at least one non-merge commit out of all ISO weeks touched by the window, shown as `active/total` (e.g., `12/13`). |
 | **Weekend Commits** | Unique non-merge commits authored on Saturday or Sunday (MYT) within the window. |
 | **Active Repos** | Distinct repositories represented in the member's collected commit records (includes merge commits). |
@@ -184,7 +184,7 @@ PR Opened ───[ Median 1st Review ]───► 1st Human Review ───[
 - **Total Commits & Commits / Day**
   - Directional activity indicator only — **do not treat commit count as a productivity ranking**. Two equally strong engineers can differ by 5× purely from Git habits (committing every small save vs. squashing locally). Also note that squash- and rebase-merged PRs can slightly inflate commit counts because branch SHAs and main-branch SHAs differ.
 - **Coding Days / Week & Active Weeks**
-  - **Coding Days / Week** follows Appfire Flow's formula (zero-commit weeks are excluded so PTO doesn't distort normal working rhythm). Around **3.5–4.5** is typical for hands-on engineers (lower is normal for tech leads/managers spending time on design, reviews, and planning).
+  - **Coding Days / Week** excludes zero-commit weeks so PTO or leave doesn't distort normal working rhythm. Around **3.5–4.5** is typical for hands-on engineers (lower is normal for tech leads/managers spending time on design, reviews, and planning).
   - Always read it next to **Active Weeks** (e.g., `48/52` vs. `4/52`) — `4.0 coding days/week` across `4/52` weeks means someone only committed during 4 weeks of the year (onboarding, leave, or mostly non-coding work).
 - **Weekend Commits**
   - A **burnout / sustainability signal**, not a badge of honor. Occasional weekend commits happen around releases, but sustained high weekend commits across a team can point to unrealistic deadlines, on-call toil, or after-hours crunch.
