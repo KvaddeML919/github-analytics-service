@@ -1,9 +1,13 @@
 """GitHub API helpers, search functions, and per-user query functions."""
 
+import atexit
+import math
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -24,6 +28,170 @@ GitHubItem = Dict[str, Any]
 CommitItem = Dict[str, Any]
 PullRequestItem = Dict[str, Any]
 
+# Transient server-side statuses that are worth retrying.
+_TRANSIENT_STATUS_CODES = {500, 502, 503, 504}
+
+# Captured at import time so tests that monkeypatch ``requests.get`` keep
+# working: when the attribute is replaced we bypass the pooled session.
+_DEFAULT_REQUESTS_GET = requests.get
+
+# Per-thread keep-alive sessions (main thread + search call paths).
+_MAIN_SESSION_LOCAL = threading.local()
+_OPEN_SESSIONS: List[requests.Session] = []
+_SESSIONS_LOCK = threading.Lock()
+
+
+def _close_open_sessions() -> None:
+    """Close every tracked session (registered with ``atexit``)."""
+    with _SESSIONS_LOCK:
+        sessions = list(_OPEN_SESSIONS)
+        _OPEN_SESSIONS.clear()
+    for session in sessions:
+        try:
+            session.close()
+        except Exception:  # pragma: no cover - best-effort cleanup
+            pass
+
+
+atexit.register(_close_open_sessions)
+
+
+def _get_session(
+    local_storage: Optional[threading.local] = None,
+    tracked_sessions: Optional[List[requests.Session]] = None,
+    lock: Optional[threading.Lock] = None,
+) -> requests.Session:
+    """Return this thread's cached ``requests.Session``, creating it lazily."""
+    if local_storage is None:
+        local_storage = _MAIN_SESSION_LOCAL
+    if tracked_sessions is None:
+        tracked_sessions = _OPEN_SESSIONS
+    if lock is None:
+        lock = _SESSIONS_LOCK
+
+    session = getattr(local_storage, "session", None)
+    if session is None:
+        session = requests.Session()
+        local_storage.session = session
+        with lock:
+            tracked_sessions.append(session)
+    return session
+
+
+def _reset_session(local_storage: Optional[threading.local] = None) -> None:
+    """Drop this thread's cached session so a dead socket is never reused."""
+    if local_storage is None:
+        local_storage = _MAIN_SESSION_LOCAL
+
+    session = getattr(local_storage, "session", None)
+    if session is None:
+        return
+    local_storage.session = None
+    with _SESSIONS_LOCK:
+        if session in _OPEN_SESSIONS:
+            _OPEN_SESSIONS.remove(session)
+    try:
+        session.close()
+    except Exception:  # pragma: no cover - best-effort cleanup
+        pass
+
+
+def _http_get(
+    url: str,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Headers] = None,
+    timeout: Optional[int] = None,
+    local_storage: Optional[threading.local] = None,
+    tracked_sessions: Optional[List[requests.Session]] = None,
+    lock: Optional[threading.Lock] = None,
+) -> requests.Response:
+    """GET ``url`` reusing a keep-alive session.
+
+    If ``requests.get`` has been monkeypatched (tests), delegate to it directly
+    so existing mocks keep behaving exactly as before.
+    """
+    if requests.get is not _DEFAULT_REQUESTS_GET:
+        return requests.get(url, params=params, headers=headers, timeout=timeout)
+
+    session = _get_session(local_storage, tracked_sessions, lock)
+    return session.get(url, params=params, headers=headers, timeout=timeout)
+
+
+def _get_header(resp: requests.Response, name: str, default: Any = None) -> Any:
+    """Read a response header case-insensitively, tolerating headerless fakes."""
+    headers = getattr(resp, "headers", None) or {}
+    target = name.lower()
+    try:
+        for key, value in headers.items():
+            if str(key).lower() == target:
+                return value
+    except AttributeError:  # pragma: no cover - defensive
+        return default
+    try:
+        return headers.get(name, default)
+    except AttributeError:  # pragma: no cover - defensive
+        return default
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[int]:
+    """Parse a ``Retry-After`` header into whole seconds, or ``None``."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            seconds = float(text)
+        except ValueError:
+            try:
+                parsed = parsedate_to_datetime(text)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if parsed is None:  # pragma: no cover - defensive
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            seconds = (parsed - datetime.now(timezone.utc)).total_seconds()
+    if seconds <= 0:
+        return None
+    return math.ceil(seconds)
+
+
+def _is_rate_limit_response(resp: requests.Response) -> bool:
+    """Return True only when the response really signals a rate limit."""
+    status = getattr(resp, "status_code", None)
+    if status == 429:
+        return True
+    if status != 403:
+        return False
+
+    if _get_header(resp, "Retry-After") is not None:
+        return True
+    if str(_get_header(resp, "X-RateLimit-Remaining")) == "0":
+        return True
+
+    headers = getattr(resp, "headers", None) or {}
+    text = getattr(resp, "text", "") or ""
+    message = ""
+    if not text:
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            message = payload.get("message") or ""
+    body = f"{text} {message}".lower()
+    if "rate limit" in body or "abuse" in body:
+        return True
+    # Headerless/bodyless 403s (e.g. simple test doubles) keep legacy behaviour.
+    if not headers and not body.strip():
+        return True
+    return False
+
 
 def set_api_base(api_base: str) -> None:
     """Set the API base used by subsequent requests for the active profile."""
@@ -32,14 +200,29 @@ def set_api_base(api_base: str) -> None:
 
 
 def _handle_rate_limit(resp: requests.Response, attempt: int, max_attempts: int) -> int:
-    """Handle 403 rate-limit responses. Sleeps and returns seconds waited."""
-    reset_ts = int(resp.headers.get("X-RateLimit-Reset", time.time() + 60))
-    wait = max(reset_ts - int(time.time()), 5)
-    if wait > MAX_RATE_LIMIT_WAIT:
-        wait = MAX_RATE_LIMIT_WAIT
+    """Handle rate-limit responses (403/429). Sleeps and returns seconds waited."""
+    remaining_raw = _get_header(resp, "X-RateLimit-Remaining")
+    limit = _get_header(resp, "X-RateLimit-Limit", "unknown")
 
-    remaining = resp.headers.get("X-RateLimit-Remaining", "0")
-    limit = resp.headers.get("X-RateLimit-Limit", "unknown")
+    retry_after = _parse_retry_after(_get_header(resp, "Retry-After"))
+    if retry_after is not None:
+        # Explicit server instruction wins over reset/backoff heuristics.
+        wait = max(retry_after, 1)
+    elif remaining_raw is not None and str(remaining_raw) == "0":
+        # Primary rate limit: wait for the quota window to reset.
+        reset_raw = _get_header(resp, "X-RateLimit-Reset")
+        try:
+            reset_ts = int(reset_raw)
+        except (TypeError, ValueError):
+            reset_ts = int(time.time()) + 60
+        wait = max(reset_ts - int(time.time()) + 1, 5)
+    else:
+        # Secondary rate limit (or a bare 429): exponential backoff.
+        wait = 15 * (2 ** max(attempt - 1, 0))
+
+    wait = min(wait, MAX_RATE_LIMIT_WAIT)
+
+    remaining = remaining_raw if remaining_raw is not None else "0"
 
     info(f"    Rate limited (attempt {attempt}/{max_attempts}). "
          f"Remaining: {remaining}/{limit}. Waiting {wait}s ...")
@@ -65,12 +248,13 @@ def _search_request(
     for attempt in range(1, config.max_retries + 1):
         last_response = None
         try:
-            resp = requests.get(url, params=params, headers=req_headers, timeout=config.request_timeout_seconds)
+            resp = _http_get(url, params=params, headers=req_headers, timeout=config.request_timeout_seconds)
         except requests.exceptions.Timeout:
             error(f"    Request timeout (attempt {attempt}/{config.max_retries}): {config.request_timeout_seconds}s timeout exceeded")
             time.sleep(5 * attempt)
             continue
         except requests.exceptions.ConnectionError as exc:
+            _reset_session()
             error(f"    Connection error (attempt {attempt}/{config.max_retries}): {exc}")
             time.sleep(5 * attempt)
             continue
@@ -80,9 +264,15 @@ def _search_request(
             continue
         last_response = resp
 
-        if resp.status_code == 403:
+        if _is_rate_limit_response(resp):
             _handle_rate_limit(resp, attempt, config.max_retries)
             continue
+
+        if resp.status_code in _TRANSIENT_STATUS_CODES:
+            error(f"    Server error (attempt {attempt}/{config.max_retries}): HTTP {resp.status_code}")
+            if attempt < config.max_retries:
+                time.sleep(5 * attempt)
+                continue
 
         resp.raise_for_status()
         data = resp.json()
@@ -125,15 +315,29 @@ def _search_all_items(
         for attempt in range(1, config.max_retries + 1):
             last_response = None
             try:
-                resp = requests.get(url, params=params, headers=req_headers, timeout=config.request_timeout_seconds)
+                resp = _http_get(url, params=params, headers=req_headers, timeout=config.request_timeout_seconds)
+            except requests.exceptions.Timeout:
+                error(f"    Request timeout (attempt {attempt}/{config.max_retries}): {config.request_timeout_seconds}s timeout exceeded")
+                time.sleep(5 * attempt)
+                continue
+            except requests.exceptions.ConnectionError as exc:
+                _reset_session()
+                error(f"    Connection error (attempt {attempt}/{config.max_retries}): {exc}")
+                time.sleep(5 * attempt)
+                continue
             except requests.exceptions.RequestException as exc:
                 error(f"    Request error (attempt {attempt}/{config.max_retries}): {exc}")
                 time.sleep(5 * attempt)
                 continue
             last_response = resp
-            if resp.status_code == 403:
+            if _is_rate_limit_response(resp):
                 _handle_rate_limit(resp, attempt, config.max_retries)
                 continue
+            if resp.status_code in _TRANSIENT_STATUS_CODES:
+                error(f"    Server error (attempt {attempt}/{config.max_retries}): HTTP {resp.status_code}")
+                if attempt < config.max_retries:
+                    time.sleep(5 * attempt)
+                    continue
             resp.raise_for_status()
             success = True
             break
@@ -271,31 +475,92 @@ def fetch_pr_branch_commits(
 
     uname = username.lower()
 
+    pool_local = threading.local()
+    pool_sessions: List[requests.Session] = []
+    pool_sessions_lock = threading.Lock()
+
     def _fetch_commits_for_pr(item: PullRequestItem) -> List[CommitItem]:
         pr_url = (item.get("pull_request") or {}).get("url")
         if not pr_url:
             return []
-        repo_match = re.match(r".*/repos/([^/]+/[^/]+)/pulls/", pr_url)
-        repo_name = repo_match.group(1) if repo_match else None
+        pr_match = re.match(r".*/repos/([^/]+/[^/]+)/pulls/(\d+)", pr_url)
+        repo_name = pr_match.group(1) if pr_match else None
+        pr_number = pr_match.group(2) if pr_match else None
+        pr_label = (
+            f"{repo_name}#{pr_number}" if (repo_name and pr_number)
+            else (repo_name or pr_url)
+        )
         try:
             result = []
             raw_total = 0
             page = 1
             while True:
-                resp = requests.get(
-                    f"{pr_url}/commits",
-                    headers=headers,
-                    params={"per_page": config.commits_per_page, "page": page},
-                    timeout=config.request_timeout_seconds,
-                )
-                if resp.status_code != 200:
-                    warning(
-                        f"    Warning: failed to fetch commits for PR "
-                        f"(HTTP {resp.status_code})."
-                    )
+                page_commits: Optional[List[CommitItem]] = None
+                for attempt in range(1, config.max_retries + 1):
+                    try:
+                        resp = _http_get(
+                            f"{pr_url}/commits",
+                            headers=headers,
+                            params={"per_page": config.commits_per_page, "page": page},
+                            timeout=config.request_timeout_seconds,
+                            local_storage=pool_local,
+                            tracked_sessions=pool_sessions,
+                            lock=pool_sessions_lock,
+                        )
+                    except requests.exceptions.ConnectionError as exc:
+                        _reset_session(pool_local)
+                        if attempt < config.max_retries:
+                            time.sleep(min(2 ** (attempt - 1), 10))
+                            continue
+                        warning(
+                            f"    Warning: failed to fetch commits for PR {pr_label} "
+                            f"(page {page}): {exc}"
+                        )
+                        break
+                    except requests.exceptions.RequestException as exc:
+                        if attempt < config.max_retries:
+                            time.sleep(min(2 ** (attempt - 1), 10))
+                            continue
+                        warning(
+                            f"    Warning: failed to fetch commits for PR {pr_label} "
+                            f"(page {page}): {exc}"
+                        )
+                        break
+
+                    if _is_rate_limit_response(resp):
+                        if attempt < config.max_retries:
+                            _handle_rate_limit(resp, attempt, config.max_retries)
+                            continue
+                        warning(
+                            f"    Warning: failed to fetch commits for PR {pr_label} "
+                            f"(HTTP {resp.status_code})."
+                        )
+                        break
+
+                    if resp.status_code in _TRANSIENT_STATUS_CODES:
+                        if attempt < config.max_retries:
+                            time.sleep(min(2 ** (attempt - 1), 10))
+                            continue
+                        warning(
+                            f"    Warning: failed to fetch commits for PR {pr_label} "
+                            f"(HTTP {resp.status_code})."
+                        )
+                        break
+
+                    if resp.status_code != 200:
+                        warning(
+                            f"    Warning: failed to fetch commits for PR {pr_label} "
+                            f"(HTTP {resp.status_code})."
+                        )
+                        break
+
+                    page_commits = resp.json()
                     break
 
-                page_commits = resp.json()
+                if page_commits is None:
+                    # Give up on this PR but keep commits from earlier pages.
+                    break
+
                 raw_total += len(page_commits)
                 for commit in page_commits:
                     author = commit.get("author")
@@ -310,9 +575,8 @@ def fetch_pr_branch_commits(
                 page += 1
 
             if raw_total >= config.pr_commits_hard_cap:
-                pr_desc = repo_name or pr_url
                 warning(
-                    f"    Warning: PR {pr_desc} hit GitHub's "
+                    f"    Warning: PR {pr_label} hit GitHub's "
                     f"{config.pr_commits_hard_cap}-commit limit on the PR commits "
                     "endpoint; its commit data may be incomplete."
                 )
@@ -325,12 +589,22 @@ def fetch_pr_branch_commits(
     # Use dict for O(1) lookups and to maintain order
     commits_by_sha: Dict[str, CommitItem] = {}
 
-    with ThreadPoolExecutor(max_workers=PR_BRANCH_WORKERS) as pool:
-        for batch in pool.map(_fetch_commits_for_pr, pr_items):
-            for commit in batch:
-                sha = commit.get("sha")
-                if sha and sha not in commits_by_sha:
-                    commits_by_sha[sha] = commit
+    try:
+        with ThreadPoolExecutor(max_workers=config.pr_branch_workers) as pool:
+            for batch in pool.map(_fetch_commits_for_pr, pr_items):
+                for commit in batch:
+                    sha = commit.get("sha")
+                    if sha and sha not in commits_by_sha:
+                        commits_by_sha[sha] = commit
+    finally:
+        with pool_sessions_lock:
+            sessions = list(pool_sessions)
+            pool_sessions.clear()
+        for session in sessions:
+            try:
+                session.close()
+            except Exception:  # pragma: no cover - best-effort cleanup
+                pass
 
     return list(commits_by_sha.values())
 

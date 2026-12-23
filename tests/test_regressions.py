@@ -1,4 +1,5 @@
 import os
+import time
 import unittest
 from datetime import date
 from unittest.mock import patch
@@ -245,6 +246,268 @@ class DuplicateUsernameTests(unittest.TestCase):
     def test_dedupe_usernames_preserves_order_and_removes_repeats(self):
         result = github_stats._dedupe_usernames(["alice", "bob", "alice", "carol", "bob"])
         self.assertEqual(result, ["alice", "bob", "carol"])
+
+
+class HeaderedFakeResponse:
+    """FakeResponse variant that carries headers/text like a real response."""
+
+    def __init__(self, status_code=200, headers=None, payload=None, text=None):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.payload = payload if payload is not None else {}
+        self.text = text if text is not None else ""
+
+    def json(self):
+        return self.payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+
+class RateLimitAndRetryRegressionTests(unittest.TestCase):
+    def test_handle_rate_limit_respects_retry_after_header(self):
+        resp = HeaderedFakeResponse(
+            status_code=429,
+            headers={
+                "Retry-After": "42",
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(int(time.time()) + 900),
+            },
+            payload={"message": "API rate limit exceeded"},
+        )
+
+        with (
+            patch.object(github_api, "MAX_RATE_LIMIT_WAIT", 120),
+            patch.object(github_api.time, "sleep") as sleep,
+            patch.object(github_api, "info"),
+        ):
+            wait = github_api._handle_rate_limit(resp, 1, 3)
+
+        self.assertEqual(wait, 42)
+        sleep.assert_called_once_with(42)
+
+    def test_handle_rate_limit_uses_exponential_backoff_for_secondary_limit(self):
+        # Secondary limit: quota remains (17/30) and the reset window is near,
+        # so neither Retry-After nor reset should drive the wait time.
+        resp = HeaderedFakeResponse(
+            status_code=403,
+            headers={
+                "X-RateLimit-Remaining": "17",
+                "X-RateLimit-Limit": "30",
+                "X-RateLimit-Reset": str(int(time.time()) + 30),
+            },
+            payload={"message": "You have exceeded a secondary rate limit"},
+        )
+
+        waits = []
+        with (
+            patch.object(github_api, "MAX_RATE_LIMIT_WAIT", 120),
+            patch.object(github_api.time, "sleep"),
+            patch.object(github_api, "info"),
+        ):
+            for attempt in (1, 2, 3):
+                waits.append(github_api._handle_rate_limit(resp, attempt, 5))
+
+        self.assertEqual(waits, [15, 30, 60])
+
+    def test_handle_rate_limit_uses_reset_header_for_primary_limit(self):
+        fixed_now = 1_700_000_000
+        resp = HeaderedFakeResponse(
+            status_code=403,
+            headers={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Limit": "60",
+                "X-RateLimit-Reset": str(fixed_now + 50),
+            },
+            payload={"message": "API rate limit exceeded"},
+        )
+
+        with (
+            patch.object(github_api, "MAX_RATE_LIMIT_WAIT", 120),
+            patch.object(github_api.time, "sleep") as sleep,
+            patch.object(github_api.time, "time", return_value=fixed_now),
+            patch.object(github_api, "info"),
+        ):
+            wait = github_api._handle_rate_limit(resp, 1, 3)
+
+        # Reset + 1s buffer so the quota window has definitely rolled over.
+        self.assertEqual(wait, 51)
+        sleep.assert_called_once_with(51)
+
+    def test_search_request_retries_on_429_and_succeeds(self):
+        responses = [
+            HeaderedFakeResponse(
+                status_code=429,
+                headers={"Retry-After": "1"},
+                payload={"message": "API rate limit exceeded"},
+            ),
+            FakeResponse(payload={"total_count": 2, "items": [{"id": 1}, {"id": 2}]}),
+        ]
+
+        def fake_get(*_args, **_kwargs):
+            return responses.pop(0)
+
+        with (
+            patch.object(github_api.config, "max_retries", 3),
+            patch.object(github_api.requests, "get", side_effect=fake_get),
+            patch.object(github_api.time, "sleep") as sleep,
+            patch.object(github_api, "info"),
+        ):
+            total, items = github_api._search_request(
+                "https://api.github.com/search/issues", {}, {}
+            )
+
+        self.assertEqual(total, 2)
+        self.assertEqual([item["id"] for item in items], [1, 2])
+        sleep.assert_called_once_with(1)
+
+    def test_search_request_does_not_sleep_on_non_rate_limit_403(self):
+        resp = HeaderedFakeResponse(
+            status_code=403,
+            headers={"X-RateLimit-Remaining": "25", "X-RateLimit-Limit": "30"},
+            payload={"message": "Resource not accessible by personal access token"},
+        )
+
+        with (
+            patch.object(github_api.config, "max_retries", 3),
+            patch.object(github_api.requests, "get", return_value=resp),
+            patch.object(github_api, "_handle_rate_limit") as handle_rate_limit,
+            patch.object(github_api.time, "sleep") as sleep,
+            patch.object(github_api, "error"),
+        ):
+            with self.assertRaises(requests.HTTPError):
+                github_api._search_request(
+                    "https://api.github.com/search/issues", {}, {}
+                )
+
+        handle_rate_limit.assert_not_called()
+        sleep.assert_not_called()
+
+    def test_pr_branch_commits_retries_on_connection_error_and_recovers(self):
+        page_commits = [{"sha": "sha-1", "author": {"login": "alice"}}]
+        calls = {"count": 0}
+
+        def fake_get(*_args, **_kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise requests.exceptions.ConnectionError(
+                    ConnectionResetError(54, "Connection reset by peer")
+                )
+            return FakeResponse(payload=page_commits)
+
+        pr_items = [{
+            "pull_request": {
+                "url": "https://api.github.com/repos/acme/repo/pulls/7",
+            },
+        }]
+        with (
+            patch.object(github_api.config, "max_retries", 3),
+            patch.object(github_api.config, "pr_branch_workers", 1),
+            patch.object(github_api.requests, "get", side_effect=fake_get),
+            patch.object(github_api.time, "sleep"),
+            patch.object(github_api, "info"),
+            patch.object(github_api, "warning") as warning,
+        ):
+            commits = github_api.fetch_pr_branch_commits(pr_items, {}, "alice")
+
+        self.assertEqual([commit["sha"] for commit in commits], ["sha-1"])
+        self.assertEqual(calls["count"], 2)
+        warning.assert_not_called()
+
+    def test_pr_branch_commits_retries_on_rate_limit_and_5xx(self):
+        page_commits = [{"sha": "sha-1", "author": {"login": "alice"}}]
+        responses = [
+            HeaderedFakeResponse(
+                status_code=429,
+                headers={"Retry-After": "1"},
+                payload={"message": "API rate limit exceeded"},
+            ),
+            HeaderedFakeResponse(status_code=502, payload={}),
+            FakeResponse(payload=page_commits),
+        ]
+
+        def fake_get(*_args, **_kwargs):
+            return responses.pop(0)
+
+        pr_items = [{
+            "pull_request": {
+                "url": "https://api.github.com/repos/acme/repo/pulls/7",
+            },
+        }]
+        with (
+            patch.object(github_api.config, "max_retries", 3),
+            patch.object(github_api.config, "pr_branch_workers", 1),
+            patch.object(github_api.requests, "get", side_effect=fake_get),
+            patch.object(github_api.time, "sleep"),
+            patch.object(github_api, "info"),
+            patch.object(github_api, "warning") as warning,
+        ):
+            commits = github_api.fetch_pr_branch_commits(pr_items, {}, "alice")
+
+        self.assertEqual([commit["sha"] for commit in commits], ["sha-1"])
+        self.assertEqual(responses, [])
+        warning.assert_not_called()
+
+    def test_pr_branch_commits_warning_includes_pr_number(self):
+        pr_items = [{
+            "pull_request": {
+                "url": "https://api.github.com/repos/acme/repo/pulls/42",
+            },
+        }]
+
+        # Permanent failure (non-rate-limit 403) names the PR.
+        forbidden = HeaderedFakeResponse(
+            status_code=403,
+            headers={"X-RateLimit-Remaining": "25", "X-RateLimit-Limit": "30"},
+            payload={"message": "Resource not accessible by personal access token"},
+        )
+        with (
+            patch.object(github_api.config, "pr_branch_workers", 1),
+            patch.object(github_api.requests, "get", return_value=forbidden),
+            patch.object(github_api.time, "sleep"),
+            patch.object(github_api, "info"),
+            patch.object(github_api, "warning") as warning,
+        ):
+            commits = github_api.fetch_pr_branch_commits(pr_items, {}, "alice")
+
+        self.assertEqual(commits, [])
+        failure_messages = [call.args[0] for call in warning.call_args_list]
+        self.assertTrue(
+            any("acme/repo#42" in message for message in failure_messages),
+            failure_messages,
+        )
+
+        # 250-commit cap warning also names the PR.
+        def fake_get(_url, params, **_kwargs):
+            page = params["page"]
+            if page == 3:
+                commits_on_page = [
+                    {"sha": f"sha-{page}-{i}", "author": {"login": "alice"}}
+                    for i in range(50)
+                ]
+            else:
+                commits_on_page = [
+                    {"sha": f"sha-{page}-{i}", "author": {"login": "alice"}}
+                    for i in range(100)
+                ]
+            return FakeResponse(payload=commits_on_page)
+
+        with (
+            patch.object(github_api.config, "pr_branch_workers", 1),
+            patch.object(github_api.requests, "get", side_effect=fake_get),
+            patch.object(github_api.time, "sleep"),
+            patch.object(github_api, "info"),
+            patch.object(github_api, "warning") as warning,
+        ):
+            commits = github_api.fetch_pr_branch_commits(pr_items, {}, "alice")
+
+        self.assertEqual(len(commits), 250)
+        cap_messages = [call.args[0] for call in warning.call_args_list]
+        self.assertTrue(
+            any("acme/repo#42" in message for message in cap_messages),
+            cap_messages,
+        )
 
 
 if __name__ == "__main__":
