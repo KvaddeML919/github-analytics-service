@@ -1070,5 +1070,147 @@ class ListBImprovementTests(unittest.TestCase):
         self.assertEqual(calls[1], "author:alice org:acme author-date:2026-01-01..2026-01-31")
 
 
+class ValidateTokenResponse:
+    """Minimal requests.Response stand-in for validate_token tests."""
+
+    def __init__(self, status_code=200, headers=None, payload=None, text=None):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.payload = payload if payload is not None else {}
+        self.text = text if text is not None else ""
+
+    @property
+    def ok(self):
+        return self.status_code < 400
+
+    def json(self):
+        return self.payload
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+
+class ValidateTokenTests(unittest.TestCase):
+    @staticmethod
+    def _fake_get(responses):
+        def fake_get(url, **_kwargs):
+            for suffix, response in responses.items():
+                if url.endswith(suffix):
+                    return response
+            raise AssertionError(f"unexpected URL: {url}")
+
+        return fake_get
+
+    def test_admin_org_and_write_org_satisfy_read_org_scope(self):
+        for scopes in ("repo, admin:org", "repo, write:org"):
+            with self.subTest(scopes=scopes):
+                responses = {
+                    "/user": ValidateTokenResponse(
+                        headers={"X-OAuth-Scopes": scopes},
+                        payload={"login": "alice"},
+                    ),
+                    "/orgs/acme/repos": ValidateTokenResponse(payload=[]),
+                }
+
+                with (
+                    patch.object(github_stats.requests, "get", side_effect=self._fake_get(responses)),
+                    patch.object(github_stats, "info") as info,
+                    patch.object(github_stats, "warning") as warning,
+                    patch.object(github_stats, "error") as error,
+                ):
+                    # No SystemExit means the scope check passed.
+                    github_stats.validate_token("token", "acme", "https://api.github.com")
+
+                info_lines = [call.args[0] for call in info.call_args_list]
+                self.assertTrue(any("Token valid" in line for line in info_lines), info_lines)
+                error.assert_not_called()
+                warning.assert_not_called()
+
+    def test_fine_grained_pat_without_oauth_scopes_header_succeeds(self):
+        responses = {
+            "/user": ValidateTokenResponse(payload={"login": "alice"}),
+            "/orgs/acme/repos": ValidateTokenResponse(payload=[]),
+        }
+
+        with (
+            patch.object(github_stats.requests, "get", side_effect=self._fake_get(responses)),
+            patch.object(github_stats, "info") as info,
+            patch.object(github_stats, "warning") as warning,
+            patch.object(github_stats, "error") as error,
+        ):
+            github_stats.validate_token(
+                "github_pat_abc123", "acme", "https://api.github.com"
+            )
+
+        info_lines = [call.args[0] for call in info.call_args_list]
+        self.assertTrue(
+            any("Fine-grained token detected" in line for line in info_lines), info_lines
+        )
+        self.assertTrue(any("Token valid" in line for line in info_lines), info_lines)
+        error.assert_not_called()
+        warning.assert_not_called()
+
+    def test_org_403_without_sso_prints_github_message_and_not_sso_instructions(self):
+        responses = {
+            "/user": ValidateTokenResponse(
+                headers={"X-OAuth-Scopes": "repo, read:org"},
+                payload={"login": "alice"},
+            ),
+            "/orgs/acme/repos": ValidateTokenResponse(
+                status_code=403,
+                payload={"message": "Your IP address is not permitted to access this resource."},
+            ),
+        }
+
+        with (
+            patch.object(github_stats.requests, "get", side_effect=self._fake_get(responses)),
+            patch.object(github_stats, "info"),
+            patch.object(github_stats, "warning") as warning,
+            patch.object(github_stats, "error") as error,
+            patch("builtins.input", return_value="n"),
+        ):
+            with self.assertRaises(SystemExit) as raised:
+                github_stats.validate_token("token", "acme", "https://api.github.com")
+
+        self.assertEqual(raised.exception.code, 1)
+        lines = [call.args[0] for call in warning.call_args_list]
+        self.assertTrue(
+            any("Your IP address is not permitted" in line for line in lines), lines
+        )
+        self.assertTrue(any("IP allow list" in line for line in lines), lines)
+        self.assertFalse(any("Configure SSO" in line for line in lines), lines)
+        error.assert_not_called()
+
+    def test_org_403_with_sso_header_prints_sso_instructions(self):
+        sso_url = "https://github.com/orgs/acme/sso?authorization_request=xyz"
+        responses = {
+            "/user": ValidateTokenResponse(
+                headers={"X-OAuth-Scopes": "repo, read:org"},
+                payload={"login": "alice"},
+            ),
+            "/orgs/acme/repos": ValidateTokenResponse(
+                status_code=403,
+                headers={"X-GitHub-SSO": f"required; url={sso_url}"},
+                payload={"message": "Resource not accessible by integration"},
+            ),
+        }
+
+        with (
+            patch.object(github_stats.requests, "get", side_effect=self._fake_get(responses)),
+            patch.object(github_stats, "info"),
+            patch.object(github_stats, "warning") as warning,
+            patch.object(github_stats, "error") as error,
+            patch("builtins.input", return_value="n"),
+        ):
+            with self.assertRaises(SystemExit):
+                github_stats.validate_token("token", "acme", "https://api.github.com")
+
+        lines = [call.args[0] for call in warning.call_args_list]
+        self.assertTrue(any("Configure SSO" in line for line in lines), lines)
+        self.assertTrue(any(sso_url in line for line in lines), lines)
+        error.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

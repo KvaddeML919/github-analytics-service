@@ -115,22 +115,33 @@ def validate_token(token: str, org: str, api_base: str) -> None:
         error("Create a new token at https://github.com/settings/tokens")
         error("Required scopes: repo, read:org (+ SSO authorize for your org)")
         sys.exit(1)
-
-    scopes = resp.headers.get("X-OAuth-Scopes", "")
-    scope_list = [s.strip() for s in scopes.split(",")]
-
-    missing = []
-    if "repo" not in scope_list:
-        missing.append("repo")
-    if "read:org" not in scope_list:
-        missing.append("read:org")
-
-    if missing:
-        error(f"\nError: Token is missing required scope(s): {', '.join(missing)}")
-        error(f"  Your token has: {scopes or '(none)'}")
-        error("  Go to https://github.com/settings/tokens, edit your token,")
-        error("  and enable: repo (top-level checkbox) + read:org")
+    elif not resp.ok:
+        error(f"\nError: Unexpected response from the GitHub API: HTTP {resp.status_code}")
+        error(f"Response: {(resp.text or '')[:200].strip()}")
         sys.exit(1)
+
+    if token.startswith("github_pat_") and "X-OAuth-Scopes" not in resp.headers:
+        # Fine-grained PATs do not report classic OAuth scopes; access is
+        # verified directly against the organization below instead.
+        info("Fine-grained token detected; verifying organization access directly ...")
+    else:
+        scopes = resp.headers.get("X-OAuth-Scopes", "")
+        scope_list = [s.strip() for s in scopes.split(",") if s.strip()]
+
+        missing = []
+        if "repo" not in scope_list:
+            missing.append("repo")
+        # write:org and admin:org subsume read:org, so GitHub omits read:org
+        # from X-OAuth-Scopes when either of them is granted.
+        if not any(s in scope_list for s in ("read:org", "write:org", "admin:org")):
+            missing.append("read:org")
+
+        if missing:
+            error(f"\nError: Token is missing required scope(s): {', '.join(missing)}")
+            error(f"  Your token has: {scopes or '(none)'}")
+            error("  Go to https://github.com/settings/tokens, edit your token,")
+            error("  and enable: repo (top-level checkbox) + read:org")
+            sys.exit(1)
 
     user = resp.json().get("login", "unknown")
     info(f"Token valid (authenticated as {user})")
@@ -151,11 +162,54 @@ def validate_token(token: str, org: str, api_base: str) -> None:
         error("  Check the organization name and ensure it exists.")
         sys.exit(1)
     elif org_resp.status_code == 403:
-        warning(f"\nWarning: Cannot access the {org} organization.")
-        warning("  If the org uses SAML SSO, you need to authorize the token:")
-        warning("  1. Go to https://github.com/settings/tokens")
-        warning("  2. Click 'Configure SSO' next to your token")
-        warning(f"  3. Authorize it for {org}")
+        # Extract whatever GitHub actually said so the guidance below matches
+        # the real cause instead of always blaming SAML SSO.
+        api_message = ""
+        try:
+            payload = org_resp.json()
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            raw_message = payload.get("message", "")
+            api_message = raw_message if isinstance(raw_message, str) else str(raw_message)
+        api_message = api_message.strip()
+        if not api_message:
+            api_message = (org_resp.text or "")[:200].strip()
+
+        sso_header = org_resp.headers.get("X-GitHub-SSO", "") or ""
+        remaining = str(org_resp.headers.get("X-RateLimit-Remaining", ""))
+        msg_lower = api_message.lower()
+
+        warning(f"\nWarning: Cannot access the {org} organization (HTTP 403).")
+        if api_message:
+            warning(f"  GitHub says: {api_message}")
+
+        if sso_header or "saml" in msg_lower or "sso" in msg_lower:
+            warning("  This organization requires SAML SSO authorization for the token:")
+            warning("  1. Go to https://github.com/settings/tokens")
+            warning("  2. Click 'Configure SSO' next to your token")
+            warning(f"  3. Authorize it for {org}")
+            if "url=" in sso_header:
+                sso_url = sso_header.split("url=", 1)[1].strip()
+                warning(f"  Authorize directly at: {sso_url}")
+        elif remaining == "0" or "rate limit" in msg_lower:
+            warning("  The token's GitHub API rate limit is exhausted.")
+            warning("  Wait for the limit to reset (check https://api.github.com/rate_limit) and retry.")
+        elif "ip address" in msg_lower or "allow list" in msg_lower:
+            warning("  The organization's IP allow list blocked this request.")
+            warning("  Connect through the corporate VPN/network and retry.")
+        elif "personal access token" in msg_lower or "classic" in msg_lower:
+            warning("  The organization restricts Classic personal access tokens.")
+            warning("  Use a fine-grained PAT for the org, or ask an org admin to approve it.")
+        elif "oauth" in msg_lower or "third-party" in msg_lower:
+            warning("  The organization restricts OAuth / third-party apps.")
+            warning("  Use a personal access token instead, or have an org admin approve the app.")
+        else:
+            warning("  Common causes (SAML SSO is only one possibility):")
+            warning("   - Your account is not a member of the org, or lacks access to its repos")
+            warning("   - The org's PAT policy blocks this token type")
+            warning("   - An IP allow list blocks your network (check VPN)")
+            warning("   - A corporate proxy/WAF is blocking the request")
         info("")
         proceed = input("Continue anyway? [y/N]: ").strip().lower()
         if proceed != "y":
